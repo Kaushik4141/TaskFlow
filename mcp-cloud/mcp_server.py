@@ -104,8 +104,74 @@ def sanitize_filename(name: str) -> str:
 STOPWORDS = {
     "a", "an", "the", "in", "on", "at", "to", "for", "of", "and", "or", "is", "was",
     "with", "by", "that", "this", "it", "from", "as", "be", "how", "what", "why", "where",
-    "did", "we", "i", "you", "my", "our"
+    "when", "who", "which", "did", "do", "does", "we", "i", "you", "my", "our", "me", "us",
+    "have", "has", "had", "were", "been", "about", "into", "over", "after", "before",
 }
+
+GROUNDING_DIRECTIVE = (
+    "STRICT GROUNDING CONTRACT: Answer ONLY using facts explicitly stated in the cited [TF-...] records below. "
+    "Cite [TF-YYYY-MM-DD-xxxxxx] IDs inline for every claim. Never invent, extrapolate, or guess file paths, URLs, "
+    "error codes, dates, or commands not present in `Verified Anchors` or `Summary`. If status is `insufficient_evidence`, "
+    "state clearly that no matching TaskFlow memory record was found."
+)
+
+
+def _format_citation_id(window_end: str, rollup_id: str) -> str:
+    date_part = (window_end or "")[:10]
+    if len(date_part) != 10:
+        date_part = "0000-00-00"
+    short_id = "".join(ch for ch in (rollup_id or "") if ch.isalnum())[:6].lower() or "000000"
+    return f"TF-{date_part}-{short_id}"
+
+
+def _extract_query_tokens(raw_query: str) -> List[str]:
+    tokens: List[str] = []
+    seen: set[str] = set()
+    allowed_punct = set("_-./:#")
+    for part in raw_query.split():
+        cleaned = part.strip(" \t\r\n,;'\"`()[]{}!?<>|\\")
+        while cleaned and not (cleaned[0].isalnum() or cleaned[0] in allowed_punct):
+            cleaned = cleaned[1:]
+        while cleaned and not (cleaned[-1].isalnum() or cleaned[-1] in allowed_punct):
+            cleaned = cleaned[:-1]
+        lowered = cleaned.lower()
+        if len(lowered) <= 1 or lowered in STOPWORDS:
+            continue
+        if not any(ch.isalnum() for ch in lowered):
+            continue
+        if lowered not in seen:
+            seen.add(lowered)
+            tokens.append(lowered)
+    return tokens
+
+
+def _build_fts_or_query(tokens: List[str]) -> Optional[str]:
+    if not tokens:
+        return None
+    parts = []
+    for tok in tokens:
+        escaped = tok.replace('"', '""')
+        if len(escaped) >= 4 and all(ch.isalnum() or ch == "_" for ch in escaped):
+            parts.append(f'"{escaped}"*')
+        else:
+            parts.append(f'"{escaped}"')
+    return " OR ".join(parts)
+
+
+def _empty_abstention_response(reason: str) -> Dict[str, Any]:
+    return {
+        "status": "insufficient_evidence",
+        "confidence_tier": "insufficient_evidence",
+        "scoped_count": 0,
+        "results": [],
+        "grounding_directive": GROUNDING_DIRECTIVE,
+        "context_summary": (
+            "### Scoped Memory Context (TaskFlow Hybrid GraphRAG):\n"
+            "- **Status**: `insufficient_evidence`\n"
+            f"- **Notice**: {reason}\n"
+            f"- **Instruction**: {GROUNDING_DIRECTIVE}"
+        ),
+    }
 
 
 def tool_query_graph_memory(
@@ -117,10 +183,12 @@ def tool_query_graph_memory(
     limit: int = 5,
     user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute high-speed, scope-first memory retrieval across historical rollups and graph edges.
+    """Execute full-corpus Hybrid GraphRAG retrieval (FTS5 BM25 + Verbatim Anchors + Provenance Graph + RRF).
 
-    Prunes 100K+ nodes down to the relevant scope in < 5ms, avoiding keyword flood and context explosion.
+    Eliminates the legacy pre-score LIMIT 100 ceiling so queries scale cleanly to 1M+ rollups
+    with a calibrated abstention gate and `[TF-...]` citations.
     """
+    limit = max(1, min(int(limit or 5), 20))
     effective_user = user_id or os.environ.get("TASKFLOW_USER_ID")
     if not effective_user and SUPABASE_CLIENT_AVAILABLE:
         try:
@@ -135,89 +203,279 @@ def tool_query_graph_memory(
             try:
                 import cloud_agent
                 cm = cloud_agent.CloudMemory(user_id=effective_user)
-                return cm.query(query=query, project=project, time_bucket=time_bucket, limit=limit)
+                return cm.query(
+                    query=query,
+                    project=project,
+                    time_bucket=time_bucket,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit=limit,
+                )
             except Exception as e:
-                return {"error": f"Local database not found and Cloud Mirror query failed: {e}"}
-        return {"error": f"TaskFlow SQLite database not found at {db_path}."}
+                err_resp = _empty_abstention_response(f"Local database not found and Cloud Mirror query failed: {e}")
+                err_resp["error"] = f"Local database not found and Cloud Mirror query failed: {e}"
+                return err_resp
+        err_resp = _empty_abstention_response(f"TaskFlow SQLite database not found at {db_path}.")
+        err_resp["error"] = f"TaskFlow SQLite database not found at {db_path}."
+        return err_resp
 
     con = sqlite3.connect(str(db_path))
     con.row_factory = sqlite3.Row
     cur = con.cursor()
 
-    conditions = []
-    params: List[Any] = []
-
-    if project:
-        conditions.append("(workstream_slug = ? COLLATE NOCASE)")
-        params.append(project)
-
+    start_bound: Optional[str] = None
+    end_bound: Optional[str] = None
     if time_bucket:
-        start_t = f"{time_bucket}-01T00:00:00"
-        end_t = f"{time_bucket}-31T23:59:59"
-        conditions.append("window_end >= ? AND window_start <= ?")
-        params.extend([start_t, end_t])
+        start_bound = f"{time_bucket}-01T00:00:00"
+        end_bound = f"{time_bucket}-31T23:59:59"
     else:
         if start_date:
-            conditions.append("window_end >= ?")
-            params.append(start_date if "T" in start_date else f"{start_date}T00:00:00")
+            start_bound = start_date if "T" in start_date else f"{start_date}T00:00:00"
         if end_date:
-            conditions.append("window_start <= ?")
-            params.append(end_date if "T" in end_date else f"{end_date}T23:59:59")
+            end_bound = end_date if "T" in end_date else f"{end_date}T23:59:59"
 
-    where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    sql = f"""
-        SELECT id, task_id, window_start, window_end, title, summary_md,
-               key_points, apps, resources, workstream_slug, created_at
-        FROM rollups
-        {where_clause}
-        ORDER BY window_start DESC
-        LIMIT 100
-    """
-    try:
-        cur.execute(sql, params)
+    project_clean = project.strip() if project and project.strip() else None
+    raw_query = (query or "").strip()
+    tokens = _extract_query_tokens(raw_query)
+
+    tables = {
+        row[0]
+        for row in cur.execute("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").fetchall()
+    }
+    has_fts = "rollups_fts" in tables
+    has_anchors = "rollup_anchors" in tables
+    has_entities = "rollup_entities" in tables
+
+    # Case 1: Pure scope browse (no query terms)
+    if not tokens:
+        conds = []
+        params: List[Any] = []
+        if project_clean:
+            conds.append("workstream_slug = ? COLLATE NOCASE")
+            params.append(project_clean)
+        if start_bound:
+            conds.append("window_end >= ?")
+            params.append(start_bound)
+        if end_bound:
+            conds.append("window_start <= ?")
+            params.append(end_bound)
+        where_sql = f"WHERE {' AND '.join(conds)}" if conds else ""
+        cur.execute(
+            f"""
+            SELECT id, task_id, window_start, window_end, title, summary_md,
+                   key_points, apps, resources, workstream_slug, created_at
+            FROM rollups
+            {where_sql}
+            ORDER BY window_start DESC
+            LIMIT ?
+            """,
+            [*params, limit],
+        )
         rows = [dict(r) for r in cur.fetchall()]
-    except Exception as e:
+        if not rows:
+            con.close()
+            return _empty_abstention_response("No activity records found matching the specified scope.")
+        candidates = [(1.0 / (1.0 + i * 0.1), "scoped_recent", r) for i, r in enumerate(rows)]
+        out = _build_mcp_grounded_response(cur, len(rows), candidates, "scoped_recent", has_anchors)
         con.close()
-        return {"error": f"Database query failed: {e}"}
+        return out
 
-    if not rows:
+    # Case 2: Multi-channel Hybrid GraphRAG across full corpus (no pre-score LIMIT 100!)
+    rrf_scores: Dict[str, float] = {}
+    exact_anchor_hits: Dict[str, List[str]] = {}
+    rollup_cache: Dict[str, Dict[str, Any]] = {}
+    RRF_K = 60.0
+
+    # Channel A: SQLite FTS5 BM25
+    fts_expr = _build_fts_or_query(tokens)
+    if has_fts and fts_expr:
+        conds = ["rollups_fts MATCH ?"]
+        params = [fts_expr]
+        if project_clean:
+            conds.append("r.workstream_slug = ? COLLATE NOCASE")
+            params.append(project_clean)
+        if start_bound:
+            conds.append("r.window_end >= ?")
+            params.append(start_bound)
+        if end_bound:
+            conds.append("r.window_start <= ?")
+            params.append(end_bound)
+        params.append(80)
+        try:
+            cur.execute(
+                f"""
+                SELECT r.id, r.task_id, r.window_start, r.window_end, r.title, r.summary_md,
+                       r.key_points, r.apps, r.resources, r.workstream_slug, r.created_at,
+                       bm25(rollups_fts, 6.0, 8.0, 3.5, 1.5, 3.0, 2.5) AS bm25_rank
+                FROM rollups_fts
+                JOIN rollups r ON r.rowid = rollups_fts.rowid
+                WHERE {' AND '.join(conds)}
+                ORDER BY bm25_rank ASC, r.window_start DESC
+                LIMIT ?
+                """,
+                params,
+            )
+            for rank, row in enumerate(cur.fetchall()):
+                d = dict(row)
+                rid = d["id"]
+                bm25_pos = max(0.0, -float(d.get("bm25_rank") or 0.0))
+                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + (1.0 / (RRF_K + rank + 1)) * 1.4 + min(bm25_pos * 0.015, 0.25)
+                rollup_cache[rid] = d
+        except Exception:
+            has_fts = False
+
+    # Fallback if DB predates Rust FTS5 migration: push SQL LIKE tokens into WHERE (still no pre-filter LIMIT 100!)
+    if not has_fts:
+        like_clauses = []
+        like_params: List[Any] = []
+        for tok in tokens[:8]:
+            pat = f"%{tok}%"
+            like_clauses.append("(title LIKE ? OR summary_md LIKE ? OR coalesce(key_points,'') LIKE ? OR coalesce(apps,'') LIKE ? OR coalesce(resources,'') LIKE ?)")
+            like_params.extend([pat, pat, pat, pat, pat])
+        conds = [f"({' OR '.join(like_clauses)})"]
+        if project_clean:
+            conds.append("workstream_slug = ? COLLATE NOCASE")
+            like_params.append(project_clean)
+        if start_bound:
+            conds.append("window_end >= ?")
+            like_params.append(start_bound)
+        if end_bound:
+            conds.append("window_start <= ?")
+            like_params.append(end_bound)
+        like_params.append(100)
+        cur.execute(
+            f"""
+            SELECT id, task_id, window_start, window_end, title, summary_md,
+                   key_points, apps, resources, workstream_slug, created_at
+            FROM rollups
+            WHERE {' AND '.join(conds)}
+            ORDER BY window_start DESC
+            LIMIT ?
+            """,
+            like_params,
+        )
+        for rank, row in enumerate(cur.fetchall()):
+            d = dict(row)
+            rid = d["id"]
+            rrf_scores[rid] = rrf_scores.get(rid, 0.0) + (1.0 / (RRF_K + rank + 1)) * 1.2
+            rollup_cache[rid] = d
+
+    # Channel B: Exact Verbatim Anchor B-tree lookup (`rollup_anchors`)
+    if has_anchors and tokens:
+        placeholders = ", ".join("?" for _ in tokens)
+        try:
+            cur.execute(
+                f"""
+                SELECT rollup_id, verbatim_value
+                FROM rollup_anchors
+                WHERE normalized_value IN ({placeholders})
+                ORDER BY id DESC
+                LIMIT 80
+                """,
+                [t.lower() for t in tokens],
+            )
+            for rank, (rid, verbatim) in enumerate(cur.fetchall()):
+                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + (1.0 / (RRF_K + rank + 1)) * 1.8 + 0.35
+                exact_anchor_hits.setdefault(rid, []).append(verbatim)
+        except Exception:
+            pass
+
+    # Channel C: Provenance Graph Entity lookup (`rollup_entities`)
+    inferred_entities = []
+    for tok in tokens:
+        inferred_entities.append(f"Apps/{sanitize_filename(tok)}")
+        if "." in tok:
+            inferred_entities.append(f"Sites/{tok.lstrip('www.')}")
+    if has_entities and inferred_entities:
+        placeholders = ", ".join("?" for _ in inferred_entities)
+        ent_conds = [f"entity_id IN ({placeholders})"]
+        ent_params: List[Any] = list(inferred_entities)
+        if start_bound:
+            ent_conds.append("window_start >= ?")
+            ent_params.append(start_bound)
+        if end_bound:
+            ent_conds.append("window_start <= ?")
+            ent_params.append(end_bound)
+        ent_params.append(60)
+        try:
+            cur.execute(
+                f"""
+                SELECT rollup_id, COUNT(DISTINCT entity_id) AS cnt
+                FROM rollup_entities
+                WHERE {' AND '.join(ent_conds)}
+                GROUP BY rollup_id
+                ORDER BY cnt DESC, MAX(window_start) DESC
+                LIMIT ?
+                """,
+                ent_params,
+            )
+            for rank, (rid, cnt) in enumerate(cur.fetchall()):
+                rrf_scores[rid] = rrf_scores.get(rid, 0.0) + (1.0 / (RRF_K + rank + 1)) * 1.1 + max(0, int(cnt) - 1) * 0.08
+        except Exception:
+            pass
+
+    scoped_count = len(rrf_scores)
+    if not rrf_scores:
         con.close()
-        return {
-            "scoped_count": 0,
-            "results": [],
-            "context_summary": "No activity records found matching the specified scope."
-        }
+        return _empty_abstention_response("Zero recorded rollups or verbatim anchors matched your query.")
 
-    raw_query = (query or "").strip().lower()
-    terms = [t for t in raw_query.split() if len(t) > 1 and t not in STOPWORDS]
+    # Hydrate any rollups found via Channels B/C with hard scope enforcement
+    missing_ids = [rid for rid in rrf_scores if rid not in rollup_cache]
+    if missing_ids:
+        placeholders = ", ".join("?" for _ in missing_ids)
+        h_conds = [f"id IN ({placeholders})"]
+        h_params: List[Any] = list(missing_ids)
+        if project_clean:
+            h_conds.append("workstream_slug = ? COLLATE NOCASE")
+            h_params.append(project_clean)
+        if start_bound:
+            h_conds.append("window_end >= ?")
+            h_params.append(start_bound)
+        if end_bound:
+            h_conds.append("window_start <= ?")
+            h_params.append(end_bound)
+        cur.execute(
+            f"""
+            SELECT id, task_id, window_start, window_end, title, summary_md,
+                   key_points, apps, resources, workstream_slug, created_at
+            FROM rollups
+            WHERE {' AND '.join(h_conds)}
+            """,
+            h_params,
+        )
+        for row in cur.fetchall():
+            d = dict(row)
+            rollup_cache[d["id"]] = d
 
-    scored = []
     now = datetime.datetime.now(datetime.timezone.utc)
+    query_lower = raw_query.lower()
+    verified_candidates = []
 
-    for r in rows:
-        score = 0.0
+    for rid, base_rrf in rrf_scores.items():
+        r = rollup_cache.get(rid)
+        if not r:
+            continue
+
         title_l = (r.get("title") or "").lower()
         summary_l = (r.get("summary_md") or "").lower()
         kp_l = (r.get("key_points") or "").lower()
         apps_l = (r.get("apps") or "").lower()
         res_l = (r.get("resources") or "").lower()
 
-        if terms:
-            for term in terms:
-                if term in title_l:
-                    score += 4.0
-                if term in summary_l:
-                    score += 1.5
-                if term in kp_l:
-                    score += 2.5
-                if term in apps_l:
-                    score += 3.0
-                if term in res_l:
-                    score += 2.0
-            if raw_query and (raw_query in title_l or raw_query in summary_l):
-                score += 6.0
-        else:
-            score = 10.0
+        matched_terms = sum(
+            1
+            for t in tokens
+            if t in title_l or t in summary_l or t in kp_l or t in apps_l or t in res_l
+        )
+        has_exact_anchor = rid in exact_anchor_hits
+
+        if matched_terms == 0 and not has_exact_anchor:
+            continue
+
+        coverage = matched_terms / max(1, len(tokens))
+        final_score = base_rrf + coverage * 0.30
+        if len(tokens) >= 2 and (query_lower in title_l or query_lower in summary_l):
+            final_score += 0.25
 
         age_days = 0.0
         try:
@@ -225,41 +483,82 @@ def tool_query_graph_memory(
             age_days = max(0.0, (now - w_end).total_seconds() / 86400.0)
         except Exception:
             pass
+        final_score *= 1.0 + 0.05 / (1.0 + age_days * 0.02)
 
-        recency_mult = 1.0 / (1.0 + age_days * 0.01)
-        final_score = score * recency_mult
+        if has_exact_anchor or coverage >= 0.99:
+            tier = "verified_exact"
+        elif coverage >= 0.5:
+            tier = "hybrid_high"
+        else:
+            tier = "partial_lexical"
 
-        if terms and score <= 0.0:
-            continue
-        scored.append((final_score, r))
+        verified_candidates.append((final_score, tier, r))
 
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top_items = scored[:limit]
+    if not verified_candidates:
+        con.close()
+        return _empty_abstention_response("Insufficient evidence within the requested project/time scope.")
 
+    verified_candidates.sort(key=lambda x: x[0], reverse=True)
+    top_items = verified_candidates[:limit]
+    overall_tier = top_items[0][1]
+
+    out = _build_mcp_grounded_response(cur, scoped_count, top_items, overall_tier, has_anchors)
+    con.close()
+    return out
+
+
+def _build_mcp_grounded_response(
+    cur: sqlite3.Cursor,
+    scoped_count: int,
+    top_items: List[Any],
+    overall_tier: str,
+    has_anchors: bool,
+) -> Dict[str, Any]:
     results = []
-    summary_lines = ["### Scoped Memory Context (TaskFlow Graph Engine):"]
+    summary_lines = [
+        f"### Scoped Memory Context (TaskFlow Hybrid GraphRAG — status: `grounded`, tier: `{overall_tier}`):",
+        f"> {GROUNDING_DIRECTIVE}",
+    ]
 
-    for final_score, item in top_items:
-        connected_tools = []
-        connected_sites = []
+    for final_score, tier, item in top_items:
+        connected_tools: List[str] = []
+        connected_sites: List[str] = []
         proj = item.get("workstream_slug") or "Inbox"
+        rid = item["id"]
+        citation_id = _format_citation_id(item.get("window_end", ""), rid)
 
-        # Check graph_edges table
+        verified_anchors: List[str] = []
+        if has_anchors:
+            try:
+                cur.execute(
+                    "SELECT verbatim_value FROM rollup_anchors WHERE rollup_id = ? ORDER BY id ASC LIMIT 12",
+                    (rid,),
+                )
+                verified_anchors = [row[0] for row in cur.fetchall()]
+            except Exception:
+                pass
+
         try:
-            cur.execute("""
+            cur.execute(
+                """
                 SELECT target_entity FROM graph_edges
                 WHERE source_entity = ?
                 ORDER BY weight DESC LIMIT 8
-            """, (f"Projects/{proj}",))
+                """,
+                (f"Projects/{proj}",),
+            )
             for (tgt,) in cur.fetchall():
                 if tgt.startswith("Apps/"):
-                    connected_tools.append(f"[[{tgt}]]")
+                    link = f"[[{tgt}]]"
+                    if link not in connected_tools:
+                        connected_tools.append(link)
                 elif tgt.startswith("Sites/"):
-                    connected_sites.append(f"[[{tgt}]]")
+                    link = f"[[{tgt}]]"
+                    if link not in connected_sites:
+                        connected_sites.append(link)
         except Exception:
             pass
 
-        # Fallback to rollup apps/resources if graph_edges has no records yet
         if not connected_tools and item.get("apps"):
             try:
                 for app in json.loads(item["apps"]):
@@ -280,35 +579,39 @@ def tool_query_graph_memory(
         date_str = item["window_end"][:10] if len(item.get("window_end", "")) >= 10 else "Unknown"
         daily_link = f"Memory/Daily/{date_str}"
 
-        tools_str = ", ".join(connected_tools) if connected_tools else "None"
-        sites_str = ", ".join(connected_sites) if connected_sites else "None"
-
-        summary_lines.append(f"- **[{date_str}] [[Projects/{proj}]] — {item['title'].strip()}**")
+        summary_lines.append(f"- **[{citation_id}] [{date_str}] [[Projects/{proj}]] — {item['title'].strip()}** *(confidence: `{tier}`)*")
         summary_lines.append(f"  - **Summary**: {item['summary_md'].strip()}")
+        if verified_anchors:
+            summary_lines.append(f"  - **Verified Anchors**: `{'`, `'.join(verified_anchors)}`")
         if connected_tools:
-            summary_lines.append(f"  - **Connected Tools**: {tools_str}")
+            summary_lines.append(f"  - **Connected Tools**: {', '.join(connected_tools)}")
         if connected_sites:
-            summary_lines.append(f"  - **Referenced Sites**: {sites_str}")
+            summary_lines.append(f"  - **Referenced Sites**: {', '.join(connected_sites)}")
         summary_lines.append(f"  - **Daily Reference**: [[{daily_link}]]")
 
         results.append({
-            "rollup_id": item["id"],
+            "rollup_id": rid,
+            "citation_id": citation_id,
             "title": item["title"],
             "project_slug": item["workstream_slug"],
             "window_start": item["window_start"],
             "window_end": item["window_end"],
             "summary_md": item["summary_md"],
+            "verified_anchors": verified_anchors,
             "connected_tools": connected_tools,
             "connected_sites": connected_sites,
             "daily_note_link": daily_link,
-            "score": round(final_score, 4)
+            "score": round(final_score, 4),
+            "confidence_tier": tier,
         })
 
-    con.close()
     return {
-        "scoped_count": len(rows),
+        "status": "grounded",
+        "confidence_tier": overall_tier,
+        "scoped_count": scoped_count,
         "results": results,
-        "context_summary": "\n".join(summary_lines)
+        "grounding_directive": GROUNDING_DIRECTIVE,
+        "context_summary": "\n".join(summary_lines),
     }
 
 
@@ -344,48 +647,58 @@ def tool_read_manifest(user_id: Optional[str] = None) -> Dict[str, Any]:
         return {"error": f"Failed to parse manifest.json: {e}"}
 
 
-def tool_read_monthly_digest(year_month: str) -> Dict[str, Any]:
-    """Read a Level 3 hierarchical monthly digest note from the vault.
-
-    Args:
-        year_month: 'YYYY-MM' (e.g. '2026-09').
-    """
-    tf_root = get_taskflow_root()
-    if not tf_root:
-        return {"error": "Obsidian vault path not configured."}
-
+def tool_read_monthly_digest(year_month: str, user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Read a Level 3 hierarchical monthly digest note from the vault or E2EE cloud mirror."""
     parts = year_month.split("-")
     if len(parts) != 2:
         return {"error": f"Invalid year_month '{year_month}', expected 'YYYY-MM'."}
 
     year, month = parts[0], parts[1]
-    digest_file = tf_root / "Memory" / year / f"{month}.md"
+    tf_root = get_taskflow_root()
+    if tf_root:
+        digest_file = tf_root / "Memory" / year / f"{month}.md"
+        if digest_file.exists():
+            return {
+                "exists": True,
+                "year_month": year_month,
+                "path": str(digest_file),
+                "content": digest_file.read_text(encoding="utf-8", errors="replace"),
+            }
 
-    if not digest_file.exists():
-        return {
-            "exists": False,
-            "year_month": year_month,
-            "message": f"No monthly digest found at {digest_file}."
-        }
+    if SUPABASE_CLIENT_AVAILABLE and supabase_client.is_supabase_configured():
+        try:
+            import cloud_agent
+            cm = cloud_agent.CloudMemory(user_id=user_id)
+            cloud_res = cm.read_vault_note_by_path(f"TaskFlow/Memory/{year}/{month}.md")
+            if cloud_res.get("exists"):
+                cloud_res["year_month"] = year_month
+                return cloud_res
+        except Exception:
+            pass
 
     return {
-        "exists": True,
+        "exists": False,
         "year_month": year_month,
-        "path": str(digest_file),
-        "content": digest_file.read_text(encoding="utf-8", errors="replace")
+        "message": f"No monthly digest found for {year_month}.",
     }
 
 
-def tool_get_connected_graph(entity: str, time_bucket: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
-    """Query SQLite graph edges to retrieve connected tools, sites, and daily notes for an entity.
-
-    Args:
-        entity: The entity identifier (e.g. 'Projects/TaskFlow' or 'Apps/cursor').
-        time_bucket: Optional month filter (e.g. '2026-09').
-        limit: Maximum edges to return.
-    """
+def tool_get_connected_graph(
+    entity: str,
+    time_bucket: Optional[str] = None,
+    limit: int = 10,
+    user_id: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Query bidirectional SQLite or E2EE Cloud graph edges for an entity."""
     db_path = get_default_db_path()
     if not db_path.exists():
+        if SUPABASE_CLIENT_AVAILABLE and supabase_client.is_supabase_configured():
+            try:
+                import cloud_agent
+                cm = cloud_agent.CloudMemory(user_id=user_id)
+                return cm.get_connected_graph(entity=entity, time_bucket=time_bucket, limit=limit)
+            except Exception as e:
+                return [{"error": f"Cloud graph query failed: {e}"}]
         return [{"error": f"Database not found at {db_path}"}]
 
     con = sqlite3.connect(str(db_path))
@@ -395,20 +708,37 @@ def tool_get_connected_graph(entity: str, time_bucket: Optional[str] = None, lim
     edges = []
     try:
         if time_bucket:
-            cur.execute("""
-                SELECT target_entity, relation_type, weight, last_seen
-                FROM graph_edges
-                WHERE source_entity = ? AND time_bucket = ?
+            cur.execute(
+                """
+                SELECT neighbor AS target_entity, relation_type, SUM(weight) AS weight, MAX(last_seen) AS last_seen
+                FROM (
+                    SELECT target_entity AS neighbor, relation_type, weight, last_seen
+                    FROM graph_edges WHERE source_entity = ? AND time_bucket = ?
+                    UNION ALL
+                    SELECT source_entity AS neighbor, relation_type, weight, last_seen
+                    FROM graph_edges WHERE target_entity = ? AND time_bucket = ?
+                )
+                GROUP BY neighbor, relation_type
                 ORDER BY weight DESC LIMIT ?
-            """, (entity, time_bucket, limit))
+                """,
+                (entity, time_bucket, entity, time_bucket, limit),
+            )
         else:
-            cur.execute("""
-                SELECT target_entity, relation_type, sum(weight) as weight, max(last_seen) as last_seen
-                FROM graph_edges
-                WHERE source_entity = ?
-                GROUP BY target_entity, relation_type
+            cur.execute(
+                """
+                SELECT neighbor AS target_entity, relation_type, SUM(weight) AS weight, MAX(last_seen) AS last_seen
+                FROM (
+                    SELECT target_entity AS neighbor, relation_type, weight, last_seen
+                    FROM graph_edges WHERE source_entity = ?
+                    UNION ALL
+                    SELECT source_entity AS neighbor, relation_type, weight, last_seen
+                    FROM graph_edges WHERE target_entity = ?
+                )
+                GROUP BY neighbor, relation_type
                 ORDER BY weight DESC LIMIT ?
-            """, (entity, limit))
+                """,
+                (entity, entity, limit),
+            )
 
         for r in cur.fetchall():
             edges.append(dict(r))
@@ -549,16 +879,8 @@ def tool_read_project(project_slug: str, max_lines: int = 50, user_id: Optional[
     }
 
 
-def tool_read_daily_note(date: str = "today") -> Dict[str, Any]:
-    """Read a daily activity note from the vault.
-
-    Args:
-        date: 'today', 'yesterday', or 'YYYY-MM-DD'.
-    """
-    tf_root = get_taskflow_root()
-    if not tf_root:
-        return {"error": "Obsidian vault path not configured."}
-
+def tool_read_daily_note(date: str = "today", user_id: Optional[str] = None) -> Dict[str, Any]:
+    """Read a daily activity note from the vault or E2EE cloud mirror."""
     target = datetime.date.today()
     if date.lower() == "yesterday":
         target -= datetime.timedelta(days=1)
@@ -569,20 +891,32 @@ def tool_read_daily_note(date: str = "today") -> Dict[str, Any]:
             return {"error": f"Invalid date format '{date}'. Expected YYYY-MM-DD, today, or yesterday."}
 
     date_str = target.isoformat()
-    note_path = tf_root / "Memory" / "Daily" / f"{date_str}.md"
+    tf_root = get_taskflow_root()
+    if tf_root:
+        note_path = tf_root / "Memory" / "Daily" / f"{date_str}.md"
+        if note_path.exists():
+            return {
+                "date": date_str,
+                "exists": True,
+                "path": str(note_path),
+                "content": note_path.read_text(encoding="utf-8", errors="replace"),
+            }
 
-    if not note_path.exists():
-        return {
-            "date": date_str,
-            "exists": False,
-            "message": f"No daily note found for {date_str}."
-        }
+    if SUPABASE_CLIENT_AVAILABLE and supabase_client.is_supabase_configured():
+        try:
+            import cloud_agent
+            cm = cloud_agent.CloudMemory(user_id=user_id)
+            cloud_res = cm.read_vault_note_by_path(f"TaskFlow/Memory/Daily/{date_str}.md")
+            if cloud_res.get("exists"):
+                cloud_res["date"] = date_str
+                return cloud_res
+        except Exception:
+            pass
 
     return {
         "date": date_str,
-        "exists": True,
-        "path": str(note_path),
-        "content": note_path.read_text(encoding="utf-8", errors="replace")
+        "exists": False,
+        "message": f"No daily note found for {date_str}.",
     }
 
 
@@ -629,11 +963,11 @@ author: agent
 MCP_TOOLS = [
     {
         "name": "query_graph_memory",
-        "description": "Execute scope-first, search-second retrieval across TaskFlow activity rollups and graph edges. Returns high-density, ~300-token ground truth in < 5ms.",
+        "description": "Execute zero-hallucination Hybrid GraphRAG retrieval (FTS5 BM25 + Verbatim Anchors + Provenance Graph + RRF). Returns grounded records with [TF-...] citations and abstains cleanly when evidence is missing.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "Natural language query or keywords (e.g. 'OAuth token refresh bug')"},
+                "query": {"type": "string", "description": "Natural language query or technical identifier (e.g. 'LNK1318' or 'OAuth token refresh bug')"},
                 "project": {"type": "string", "description": "Project workstream filter (e.g. 'AuthService' or 'TaskFlow')"},
                 "time_bucket": {"type": "string", "description": "Month filter in 'YYYY-MM' format (e.g. '2026-09')"},
                 "start_date": {"type": "string", "description": "Start date in 'YYYY-MM-DD' format"},
@@ -664,11 +998,11 @@ MCP_TOOLS = [
     },
     {
         "name": "get_connected_graph",
-        "description": "Query the SQLite graph_edges table to find connected tools, sites, and daily notes for any node in < 1ms.",
+        "description": "Query bidirectional SQLite or E2EE Cloud graph edges to find connected tools, sites, projects, and daily notes for any node in < 1ms.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "entity": {"type": "string", "description": "Entity identifier (e.g. 'Projects/TaskFlow' or 'Apps/cursor')"},
+                "entity": {"type": "string", "description": "Entity identifier (e.g. 'Projects/TaskFlow', 'Apps/cursor', or 'Sites/github.com')"},
                 "time_bucket": {"type": "string", "description": "Optional month bucket in 'YYYY-MM' format"},
                 "limit": {"type": "integer", "description": "Maximum edges to return (default: 10)"}
             },
@@ -723,7 +1057,8 @@ MCP_TOOLS = [
 
 def dispatch_tool(name: str, args: Dict[str, Any], session_user_id: Optional[str] = None) -> Any:
     """Dispatch a tool call to its Python implementation."""
-    user_id = args.get("user_id") or session_user_id
+    # Prefer verified session_user_id over unauthenticated tool arg when running on remote HTTP/SSE
+    user_id = session_user_id or args.get("user_id")
     if name == "query_graph_memory":
         return tool_query_graph_memory(
             query=args.get("query"),
@@ -737,12 +1072,13 @@ def dispatch_tool(name: str, args: Dict[str, Any], session_user_id: Optional[str
     elif name == "read_manifest":
         return tool_read_manifest(user_id=user_id)
     elif name == "read_monthly_digest":
-        return tool_read_monthly_digest(year_month=args.get("year_month", ""))
+        return tool_read_monthly_digest(year_month=args.get("year_month", ""), user_id=user_id)
     elif name == "get_connected_graph":
         return tool_get_connected_graph(
             entity=args.get("entity", ""),
             time_bucket=args.get("time_bucket"),
             limit=args.get("limit", 10),
+            user_id=user_id,
         )
     elif name == "list_projects":
         return tool_list_projects(user_id=user_id)
@@ -753,7 +1089,7 @@ def dispatch_tool(name: str, args: Dict[str, Any], session_user_id: Optional[str
             user_id=user_id,
         )
     elif name == "read_daily_note":
-        return tool_read_daily_note(date=args.get("date", "today"))
+        return tool_read_daily_note(date=args.get("date", "today"), user_id=user_id)
     elif name == "create_inbox_note":
         return tool_create_inbox_note(
             title=args.get("title", "Untitled"),
@@ -790,7 +1126,7 @@ def process_jsonrpc_request(req: Dict[str, Any], session_user_id: Optional[str] 
             },
             "serverInfo": {
                 "name": "taskflow-brain",
-                "version": "2.0.0"
+                "version": "3.0.0"
             }
         }
     elif method == "tools/list":
@@ -854,11 +1190,81 @@ _SSE_SESSIONS: Dict[str, Dict[str, Any]] = {}
 _SSE_LOCK = threading.Lock()
 
 
+def _verify_supabase_bearer_jwt(token: str) -> Optional[str]:
+    """Verify a Supabase user access token against `/auth/v1/user` and return verified `sub` UUID."""
+    if not token or not SUPABASE_CLIENT_AVAILABLE:
+        return None
+    url, key = supabase_client.get_supabase_credentials()
+    if not url or not key:
+        return None
+    import urllib.request
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/auth/v1/user",
+        headers={"apikey": key, "Authorization": f"Bearer {token}"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            user_obj = json.loads(resp.read().decode("utf-8"))
+            return user_obj.get("id")
+    except Exception:
+        return None
+
+
 class MCPHTTPHandler(http.server.BaseHTTPRequestHandler):
     """Zero-dependency HTTP & SSE handler conforming to the Model Context Protocol."""
 
     def log_message(self, format: str, *args: Any) -> None:
         sys.stderr.write(f"[TaskFlow MCP Server] {self.address_string()} - {format % args}\n")
+
+    def _authenticate_request(self, query_params: Dict[str, List[str]]) -> tuple[bool, Optional[str]]:
+        """Enforce gateway API key (`MCP_API_KEY`) if configured and resolve verified tenant `user_id`."""
+        import hmac
+
+        required_api_key = os.environ.get("MCP_API_KEY", "").strip()
+        auth_header = self.headers.get("Authorization", "").strip()
+        bearer_token = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+        header_api_key = self.headers.get("x-api-key", "").strip() or query_params.get("api_key", [""])[0]
+
+        if required_api_key:
+            candidate_secret = header_api_key or bearer_token
+            if not candidate_secret or not hmac.compare_digest(candidate_secret, required_api_key):
+                # Also allow a valid Supabase user JWT if bearer_token is a JWT
+                verified_jwt_uid = _verify_supabase_bearer_jwt(bearer_token) if bearer_token.count(".") == 2 else None
+                if not verified_jwt_uid:
+                    return False, None
+                return True, verified_jwt_uid
+
+        # If a Supabase JWT bearer token is presented, cryptographically resolve `user_id` from Supabase Auth
+        if bearer_token and bearer_token.count(".") == 2:
+            verified_uid = _verify_supabase_bearer_jwt(bearer_token)
+            if verified_uid:
+                return True, verified_uid
+
+        # Localhost / single-tenant fallback
+        client_ip = self.client_address[0] if self.client_address else ""
+        is_loopback = client_ip in ("127.0.0.1", "::1", "localhost")
+
+        user_id = None
+        if is_loopback:
+            user_id = query_params.get("user_id", [None])[0] or self.headers.get("x-user-id")
+        if not user_id and SUPABASE_CLIENT_AVAILABLE:
+            try:
+                auth_uid, _ = supabase_client.get_authenticated_user()
+                user_id = auth_uid
+            except Exception:
+                pass
+        user_id = user_id or os.environ.get("TASKFLOW_USER_ID")
+        return True, user_id
+
+    def _send_unauthorized(self) -> None:
+        self.send_response(401)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(
+            json.dumps({"error": "Unauthorized: provide valid Authorization Bearer JWT or x-api-key."}).encode("utf-8")
+        )
 
     def do_OPTIONS(self) -> None:
         self.send_response(204)
@@ -871,13 +1277,10 @@ class MCPHTTPHandler(http.server.BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path in ("/sse", "/sse/"):
             query_params = parse_qs(parsed.query)
-            user_id = query_params.get("user_id", [None])[0] or self.headers.get("x-user-id")
-            if not user_id and SUPABASE_CLIENT_AVAILABLE:
-                try:
-                    auth_uid, _ = supabase_client.get_authenticated_user()
-                    user_id = auth_uid or os.environ.get("TASKFLOW_USER_ID")
-                except Exception:
-                    user_id = os.environ.get("TASKFLOW_USER_ID")
+            authorized, user_id = self._authenticate_request(query_params)
+            if not authorized:
+                self._send_unauthorized()
+                return
 
             session_id = uuid.uuid4().hex
             msg_queue: queue.Queue = queue.Queue()
@@ -892,8 +1295,6 @@ class MCPHTTPHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
             endpoint_path = f"/messages?session_id={session_id}"
-            if user_id:
-                endpoint_path += f"&user_id={user_id}"
             endpoint_msg = f"event: endpoint\r\ndata: {endpoint_path}\r\n\r\n"
             self.wfile.write(endpoint_msg.encode("utf-8"))
             self.wfile.flush()
@@ -916,22 +1317,16 @@ class MCPHTTPHandler(http.server.BaseHTTPRequestHandler):
                 with _SSE_LOCK:
                     _SSE_SESSIONS.pop(session_id, None)
         elif parsed.path in ("/", "/health"):
-            active_uid = os.environ.get("TASKFLOW_USER_ID")
-            if not active_uid and SUPABASE_CLIENT_AVAILABLE:
-                try:
-                    active_uid, _ = supabase_client.get_authenticated_user()
-                except Exception:
-                    pass
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.wfile.write(json.dumps({
                 "name": "taskflow-brain",
-                "version": "2.0.0",
+                "version": "3.0.0",
                 "status": "ready",
                 "transport": "sse",
-                "active_user_id": active_uid,
+                "auth_enforced": bool(os.environ.get("MCP_API_KEY")),
                 "sse_url": "/sse",
                 "messages_url": "/messages?session_id=<uuid>",
                 "jsonrpc_post_url": "/mcp",
@@ -959,13 +1354,10 @@ class MCPHTTPHandler(http.server.BaseHTTPRequestHandler):
         # Direct JSON-RPC mode (/mcp, /rpc, or /)
         if parsed.path in ("/mcp", "/rpc", "/"):
             query_params = parse_qs(parsed.query)
-            direct_user_id = query_params.get("user_id", [None])[0] or self.headers.get("x-user-id")
-            if not direct_user_id and SUPABASE_CLIENT_AVAILABLE:
-                try:
-                    auth_uid, _ = supabase_client.get_authenticated_user()
-                    direct_user_id = auth_uid or os.environ.get("TASKFLOW_USER_ID")
-                except Exception:
-                    direct_user_id = os.environ.get("TASKFLOW_USER_ID")
+            authorized, direct_user_id = self._authenticate_request(query_params)
+            if not authorized:
+                self._send_unauthorized()
+                return
 
             res = process_jsonrpc_request(req, session_user_id=direct_user_id)
             self.send_response(200)
@@ -992,7 +1384,7 @@ class MCPHTTPHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             target_queue = session_data["queue"]
-            session_user_id = session_data.get("user_id") or query_params.get("user_id", [None])[0] or self.headers.get("x-user-id")
+            session_user_id = session_data.get("user_id")
 
             res = process_jsonrpc_request(req, session_user_id=session_user_id)
             if res is not None:

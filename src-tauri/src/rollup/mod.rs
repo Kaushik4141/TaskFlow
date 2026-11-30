@@ -260,6 +260,19 @@ pub async fn run_rollup(
     .await
     .map_err(|err| err.to_string())?;
 
+    // Verbatim anchor extraction: capture exact file paths, URLs, error codes,
+    // CLI commands, tickets, and symbols BEFORE the 72h retention clock nulls
+    // `events.content`, indexing them into `rollup_anchors` and `rollups_fts`.
+    let extracted_anchors = crate::database::anchors::extract_anchors_from_events(&events);
+    if !extracted_anchors.is_empty() {
+        if let Err(err) =
+            crate::database::anchors::record_rollup_anchors(&state.db, &rollup.id, &extracted_anchors)
+                .await
+        {
+            eprintln!("[taskflow:rollup] verbatim anchors indexing error: {err}");
+        }
+    }
+
     // Autonomous graph indexing: index entity relationships in SQLite graph_edges
     if let Err(err) = crate::database::graph::record_rollup_edges(&state.db, &rollup).await {
         eprintln!("[taskflow:rollup] graph edges indexing error: {err}");

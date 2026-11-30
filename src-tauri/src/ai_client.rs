@@ -621,11 +621,16 @@ impl AiClient {
     pub async fn ask_memory(&self, req: &AskMemoryRequest) -> Result<AskMemoryResponse, String> {
         let context = req.context.as_deref().unwrap_or("No context available.");
         let prompt = format!(
-            "You are the TaskFlow memory engine. Answer this user's question concisely in 2-3 sentences \
-            using ONLY the recorded desktop memory context below. Mention dates, projects, tools, and actions.\n\n\
+            "You are the TaskFlow Zero-Hallucination Memory Engine. Answer the user's question concisely in 2-4 sentences \
+            using EXCLUSIVELY the verified desktop memory records below.\n\
+            STRICT RULES:\n\
+            1. Cite the `[TF-YYYY-MM-DD-xxxxxx]` citation ID inline for every factual claim.\n\
+            2. Never invent, guess, or extrapolate file paths, error codes, URLs, commands, or dates not explicitly written in `Summary` or `Verified Anchors`.\n\
+            3. If the Memory Context indicates `insufficient_evidence` or does not directly answer the question, state clearly: \
+            \"No verified TaskFlow memory record matches that question.\" Do NOT guess.\n\n\
             Question: {}\n\n\
             Memory Context:\n{}\n\n\
-            Answer:",
+            Grounded Answer:",
             req.query, context
         );
 
@@ -637,8 +642,8 @@ impl AiClient {
             let body = serde_json::json!({
                 "model": req.cloud_model.as_deref().unwrap_or("default"),
                 "messages": [{"role": "user", "content": prompt}],
-                "max_tokens": 250,
-                "temperature": 0.2
+                "max_tokens": 280,
+                "temperature": 0.0
             });
 
             match self.client

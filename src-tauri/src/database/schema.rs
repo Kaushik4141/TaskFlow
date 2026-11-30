@@ -192,6 +192,8 @@ pub async fn run_migrations(db: &SqlitePool) -> Result<(), sqlx::Error> {
     db.execute("CREATE INDEX IF NOT EXISTS idx_events_timestamp ON events(timestamp)")
         .await?;
 
+    add_column_if_missing(db, "rollups", "anchors", "TEXT DEFAULT ''").await?;
+
     // Index rollups for task timeline/range scans and project filtering at
     // 100K+ scale. Both window bounds are queried by the scheduler and
     // historical timeline views.
@@ -203,8 +205,103 @@ pub async fn run_migrations(db: &SqlitePool) -> Result<(), sqlx::Error> {
         .await?;
     db.execute("CREATE INDEX IF NOT EXISTS idx_rollups_workstream_window ON rollups(workstream_slug, window_start)")
         .await?;
+    db.execute("CREATE INDEX IF NOT EXISTS idx_rollups_workstream_nocase_window ON rollups(workstream_slug COLLATE NOCASE, window_start DESC)")
+        .await?;
     db.execute("CREATE INDEX IF NOT EXISTS idx_rollups_created_at ON rollups(created_at)")
         .await?;
+
+    // Verbatim technical anchors (file paths, URLs, error codes, CLI commands,
+    // tickets, code symbols) extracted before 72h raw event pruning so exact
+    // tokens remain 100% searchable and citable years later.
+    db.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS rollup_anchors (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            rollup_id        TEXT NOT NULL REFERENCES rollups(id) ON DELETE CASCADE,
+            anchor_type      TEXT NOT NULL,
+            verbatim_value   TEXT NOT NULL,
+            normalized_value TEXT NOT NULL,
+            event_timestamp  TEXT NOT NULL,
+            UNIQUE(rollup_id, anchor_type, normalized_value)
+        );
+        "#,
+    )
+    .await?;
+    db.execute("CREATE INDEX IF NOT EXISTS idx_rollup_anchors_norm ON rollup_anchors(normalized_value)")
+        .await?;
+    db.execute("CREATE INDEX IF NOT EXISTS idx_rollup_anchors_rollup ON rollup_anchors(rollup_id)")
+        .await?;
+
+    // Rollup <-> Entity provenance join table for sub-millisecond 1-hop and 2-hop
+    // GraphRAG candidate discovery (e.g. Apps/cursor or Sites/github.com -> exact rollups).
+    db.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS rollup_entities (
+            entity_id    TEXT NOT NULL,
+            rollup_id    TEXT NOT NULL REFERENCES rollups(id) ON DELETE CASCADE,
+            entity_kind  TEXT NOT NULL,
+            window_start TEXT NOT NULL,
+            PRIMARY KEY (entity_id, rollup_id)
+        );
+        "#,
+    )
+    .await?;
+    db.execute("CREATE INDEX IF NOT EXISTS idx_rollup_entities_entity_time ON rollup_entities(entity_id, window_start DESC)")
+        .await?;
+    db.execute("CREATE INDEX IF NOT EXISTS idx_rollup_entities_rollup ON rollup_entities(rollup_id)")
+        .await?;
+
+    // Full-Text Search (FTS5 BM25) over rollups with a code-aware tokenizer
+    // preserving '_', '-', '.', '/', ':', and '#' inside technical identifiers
+    // (e.g. LNK1318, ENG-402, src-tauri/src/retrieval.rs, query_graph_memory).
+    db.execute(
+        r#"
+        CREATE VIRTUAL TABLE IF NOT EXISTS rollups_fts USING fts5(
+            title,
+            anchors,
+            key_points,
+            summary_md,
+            apps,
+            resources,
+            content='rollups',
+            content_rowid='rowid',
+            tokenize="unicode61 tokenchars '_-./:#'"
+        );
+        "#,
+    )
+    .await?;
+
+    db.execute(
+        r#"
+        CREATE TRIGGER IF NOT EXISTS rollups_fts_ai AFTER INSERT ON rollups BEGIN
+            INSERT INTO rollups_fts(rowid, title, anchors, key_points, summary_md, apps, resources)
+            VALUES (new.rowid, new.title, coalesce(new.anchors, ''), coalesce(new.key_points, ''), new.summary_md, coalesce(new.apps, ''), coalesce(new.resources, ''));
+        END;
+        "#,
+    )
+    .await?;
+
+    db.execute(
+        r#"
+        CREATE TRIGGER IF NOT EXISTS rollups_fts_ad AFTER DELETE ON rollups BEGIN
+            INSERT INTO rollups_fts(rollups_fts, rowid, title, anchors, key_points, summary_md, apps, resources)
+            VALUES ('delete', old.rowid, old.title, coalesce(old.anchors, ''), coalesce(old.key_points, ''), old.summary_md, coalesce(old.apps, ''), coalesce(old.resources, ''));
+        END;
+        "#,
+    )
+    .await?;
+
+    db.execute(
+        r#"
+        CREATE TRIGGER IF NOT EXISTS rollups_fts_au AFTER UPDATE ON rollups BEGIN
+            INSERT INTO rollups_fts(rollups_fts, rowid, title, anchors, key_points, summary_md, apps, resources)
+            VALUES ('delete', old.rowid, old.title, coalesce(old.anchors, ''), coalesce(old.key_points, ''), old.summary_md, coalesce(old.apps, ''), coalesce(old.resources, ''));
+            INSERT INTO rollups_fts(rowid, title, anchors, key_points, summary_md, apps, resources)
+            VALUES (new.rowid, new.title, coalesce(new.anchors, ''), coalesce(new.key_points, ''), new.summary_md, coalesce(new.apps, ''), coalesce(new.resources, ''));
+        END;
+        "#,
+    )
+    .await?;
 
     // Graph edges table for sub-millisecond multi-hop relationship traversal and clustering.
     db.execute(
@@ -225,13 +322,35 @@ pub async fn run_migrations(db: &SqlitePool) -> Result<(), sqlx::Error> {
 
     db.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_source_bucket ON graph_edges(source_entity, time_bucket, weight DESC)")
         .await?;
-    db.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_target_bucket ON graph_edges(target_entity, time_bucket)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_graph_edges_target_bucket ON graph_edges(target_entity, time_bucket, weight DESC)")
         .await?;
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_graph_edges_unique ON graph_edges(source_entity, target_entity, relation_type, time_bucket)")
         .await?;
 
     drop_snapshot_artifacts(db).await?;
+    ensure_fts_populated(db).await?;
 
+    Ok(())
+}
+
+/// Rebuild `rollups_fts` once when upgrading an existing SQLite database that
+/// already has rows in `rollups` from before `rollups_fts` existed.
+async fn ensure_fts_populated(db: &SqlitePool) -> Result<(), sqlx::Error> {
+    let rollup_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rollups")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    if rollup_count == 0 {
+        return Ok(());
+    }
+    let fts_docsize_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rollups_fts_docsize")
+        .fetch_one(db)
+        .await
+        .unwrap_or(0);
+    if fts_docsize_count < rollup_count {
+        db.execute("INSERT INTO rollups_fts(rollups_fts) VALUES ('rebuild')")
+            .await?;
+    }
     Ok(())
 }
 

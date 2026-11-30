@@ -172,6 +172,7 @@ export interface ProjectCandidate {
 
 export interface MemorySearchMatch {
   rollupId: string
+  citationId?: string
   taskId: string
   title: string
   projectSlug: string | null
@@ -179,10 +180,12 @@ export interface MemorySearchMatch {
   windowEnd: string
   summaryMd: string
   keyPoints: string[]
+  verifiedAnchors?: string[]
   connectedTools: string[]
   connectedSites: string[]
   dailyNoteLink: string
   score: number
+  confidenceTier?: string
 }
 
 export interface MemorySearchResponse {

@@ -128,9 +128,74 @@ pub async fn record_rollup_edges(db: &SqlitePool, rollup: &Rollup) -> Result<usi
         }
     }
 
+    let window_start = if !rollup.window_start.is_empty() {
+        rollup.window_start.clone()
+    } else {
+        last_seen.clone()
+    };
+
+    // Record exact Rollup <-> Entity provenance in `rollup_entities` so the
+    // retrieval engine can discover candidate rollups directly from graph entities
+    // (1-hop & 2-hop) rather than only decorating results after retrieval.
+    for app in &app_entities {
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO rollup_entities (entity_id, rollup_id, entity_kind, window_start)
+            VALUES (?1, ?2, 'app', ?3)
+            ON CONFLICT(entity_id, rollup_id) DO NOTHING
+            "#,
+        )
+        .bind(app)
+        .bind(&rollup.id)
+        .bind(&window_start)
+        .execute(db)
+        .await;
+    }
+
+    for site in &site_entities {
+        let _ = sqlx::query(
+            r#"
+            INSERT INTO rollup_entities (entity_id, rollup_id, entity_kind, window_start)
+            VALUES (?1, ?2, 'site', ?3)
+            ON CONFLICT(entity_id, rollup_id) DO NOTHING
+            "#,
+        )
+        .bind(site)
+        .bind(&rollup.id)
+        .bind(&window_start)
+        .execute(db)
+        .await;
+    }
+
+    let _ = sqlx::query(
+        r#"
+        INSERT INTO rollup_entities (entity_id, rollup_id, entity_kind, window_start)
+        VALUES (?1, ?2, 'daily', ?3)
+        ON CONFLICT(entity_id, rollup_id) DO NOTHING
+        "#,
+    )
+    .bind(&daily_node)
+    .bind(&rollup.id)
+    .bind(&window_start)
+    .execute(db)
+    .await;
+
     if let Some(project_slug) = &rollup.workstream_slug {
         if !project_slug.trim().is_empty() {
             let project_node = format!("Projects/{project_slug}");
+
+            let _ = sqlx::query(
+                r#"
+                INSERT INTO rollup_entities (entity_id, rollup_id, entity_kind, window_start)
+                VALUES (?1, ?2, 'project', ?3)
+                ON CONFLICT(entity_id, rollup_id) DO NOTHING
+                "#,
+            )
+            .bind(&project_node)
+            .bind(&rollup.id)
+            .bind(&window_start)
+            .execute(db)
+            .await;
 
             // Edge: Project -> Daily note
             upsert_edge(db, &project_node, &daily_node, "active_on", &time_bucket, &last_seen, None).await?;
@@ -161,7 +226,61 @@ pub async fn record_rollup_edges(db: &SqlitePool, rollup: &Rollup) -> Result<usi
     Ok(count)
 }
 
-/// Retrieve degree-capped connected entities for a given node.
+/// Retrieve candidate rollup IDs associated with one or more graph entities
+/// (e.g. `Sites/github.com`, `Apps/cursor`, `Projects/TaskFlow`), ordered by recency.
+pub async fn get_rollup_ids_for_entities(
+    db: &SqlitePool,
+    entities: &[String],
+    start_bound: Option<&str>,
+    end_bound: Option<&str>,
+    limit: usize,
+) -> Result<Vec<(String, usize)>, sqlx::Error> {
+    if entities.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let placeholders = entities.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+    let mut conditions = vec![format!("entity_id IN ({placeholders})")];
+    if start_bound.is_some() {
+        conditions.push("window_start >= ?".to_string());
+    }
+    if end_bound.is_some() {
+        conditions.push("window_start <= ?".to_string());
+    }
+
+    let sql = format!(
+        r#"
+        SELECT rollup_id, COUNT(DISTINCT entity_id) as matched_entities
+        FROM rollup_entities
+        WHERE {}
+        GROUP BY rollup_id
+        ORDER BY matched_entities DESC, MAX(window_start) DESC
+        LIMIT ?
+        "#,
+        conditions.join(" AND ")
+    );
+
+    let mut q = sqlx::query_as::<_, (String, i64)>(&sql);
+    for ent in entities {
+        q = q.bind(ent);
+    }
+    if let Some(s) = start_bound {
+        q = q.bind(s);
+    }
+    if let Some(e) = end_bound {
+        q = q.bind(e);
+    }
+    q = q.bind(limit.min(200) as i64);
+
+    let rows = q.fetch_all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, cnt)| (id, cnt.max(1) as usize))
+        .collect())
+}
+
+/// Retrieve degree-capped connected entities for a given node (bidirectional:
+/// checks both outgoing `source_entity` and incoming `target_entity` edges).
 /// When `time_bucket` is provided (e.g. "2026-09"), queries only that bucket.
 /// When None, aggregates weights across all buckets, sorted by total weight DESC.
 pub async fn get_connected_entities(
@@ -174,10 +293,18 @@ pub async fn get_connected_entities(
     if let Some(bucket) = time_bucket {
         let rows = sqlx::query_as::<_, (String, String, f64, String)>(
             r#"
-            SELECT target_entity, relation_type, weight, last_seen
-            FROM graph_edges
-            WHERE source_entity = ?1 AND time_bucket = ?2
-            ORDER BY weight DESC
+            SELECT neighbor, relation_type, SUM(weight) as total_weight, MAX(last_seen) as latest_seen
+            FROM (
+                SELECT target_entity as neighbor, relation_type, weight, last_seen
+                FROM graph_edges
+                WHERE source_entity = ?1 AND time_bucket = ?2
+                UNION ALL
+                SELECT source_entity as neighbor, relation_type, weight, last_seen
+                FROM graph_edges
+                WHERE target_entity = ?1 AND time_bucket = ?2
+            )
+            GROUP BY neighbor, relation_type
+            ORDER BY total_weight DESC
             LIMIT ?3
             "#,
         )
@@ -199,10 +326,17 @@ pub async fn get_connected_entities(
     } else {
         let rows = sqlx::query_as::<_, (String, String, f64, String)>(
             r#"
-            SELECT target_entity, relation_type, SUM(weight) as total_weight, MAX(last_seen) as latest_seen
-            FROM graph_edges
-            WHERE source_entity = ?1
-            GROUP BY target_entity, relation_type
+            SELECT neighbor, relation_type, SUM(weight) as total_weight, MAX(last_seen) as latest_seen
+            FROM (
+                SELECT target_entity as neighbor, relation_type, weight, last_seen
+                FROM graph_edges
+                WHERE source_entity = ?1
+                UNION ALL
+                SELECT source_entity as neighbor, relation_type, weight, last_seen
+                FROM graph_edges
+                WHERE target_entity = ?1
+            )
+            GROUP BY neighbor, relation_type
             ORDER BY total_weight DESC
             LIMIT ?2
             "#,
