@@ -13,10 +13,10 @@ pub const APP_DIM: usize = 64;
 pub const CTX_HADAMARD_DIM: usize = 40;
 pub const CTX_SCALAR_DIM: usize = 8;
 pub const CTX_FEAT_DIM: usize = CTX_SCALAR_DIM + CTX_HADAMARD_DIM; // 48
-pub const STRUCT_FEAT_DIM: usize = 24;
-pub const INPUT_DIM: usize = APP_DIM + EMBED_DIM + EMBED_DIM + CTX_FEAT_DIM + STRUCT_FEAT_DIM; // 328
+pub const STRUCT_FEAT_DIM: usize = 25;
+pub const INPUT_DIM: usize = APP_DIM + EMBED_DIM + EMBED_DIM + CTX_FEAT_DIM + STRUCT_FEAT_DIM; // 329
 pub const HIDDEN_DIM: usize = 128;
-pub const NUM_CATEGORIES: usize = 16;
+pub const NUM_CATEGORIES: usize = 17;
 pub const HASH_BUCKETS: usize = 12_288;
 
 const FNV_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
@@ -197,6 +197,27 @@ const SHOPPING_MARKERS: &[&str] = &[
     "target.com", "bestbuy", "zomato", "swiggy", "doordash", "ubereats",
     "airbnb", "booking.com", "expedia", "flights to", "price:",
     "amazon.com/dp/", "amazon.in/dp/", "/cart", "/checkout",
+];
+
+const PRIVATE_PERSONAL_MARKERS: &[&str] = &[
+    // Personal messengers & private chat UI
+    "whatsapp", "web.whatsapp", "telegram", "signal", "imessage", "wechat",
+    "viber", "snapchat", "facebook messenger", "messenger.com",
+    "last seen", "end-to-end encrypted", "voice message", "missed voice call",
+    "typing...", "online now", "family group", "mom", "dad",
+    // Personal banking, wallets & UPI
+    "netbanking", "online banking", "internet banking", "mobile banking",
+    "bank account", "available balance", "savings account", "checking account",
+    "credit card statement", "wire transfer", "upi", "paytm", "phonepe",
+    "gpay", "venmo", "zelle", "cashapp", "hdfcbank", "icicibank", "onlinesbi",
+    "chase.com", "bankofamerica", "wellsfargo", "revolut", "monzo",
+    // Healthcare, medical & insurance portals
+    "mychart", "patient portal", "lab results", "test results", "prescription",
+    "medical record", "doctor appointment", "health insurance", "telehealth",
+    "practo", "zocdoc", "pharmacy",
+    // Dating, personal photos & identity vaults
+    "tinder", "bumble", "hinge", "okcupid", "google photos", "icloud photos",
+    "apple photos", "digilocker", "aadhaar", "passport", "1password", "bitwarden",
 ];
 
 #[derive(Debug, Default, Clone)]
@@ -596,6 +617,7 @@ pub fn extract_structural_features(
     let gaming = count_hits(&combined, GAMING_MARKERS, 2.0);
     let social_feed = count_hits(&combined, SOCIAL_FEED_MARKERS, 3.0);
     let shopping = count_hits(&combined, SHOPPING_MARKERS, 3.0);
+    let private_personal = count_hits(&combined, PRIVATE_PERSONAL_MARKERS, 2.0);
 
     let title_len_norm = ((window_title.chars().count() as f32) / 120.0).min(1.0);
 
@@ -647,5 +669,6 @@ pub fn extract_structural_features(
         shopping,
         title_len_norm,
         ident_density,
+        private_personal,
     ]
 }

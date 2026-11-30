@@ -1104,13 +1104,15 @@ function DeveloperSection({ onBack }: { onBack: () => void }) {
                       {item.result.categoryLabel}
                     </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => void handleOverride(item, true)}
-                    className="shrink-0 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/20"
-                  >
-                    Allow for work
-                  </button>
+                  {item.result.category !== 'private_personal' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOverride(item, true)}
+                      className="shrink-0 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                    >
+                      Allow for work
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

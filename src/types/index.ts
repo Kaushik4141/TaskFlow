@@ -55,6 +55,7 @@ export type ActivityCategory =
   | 'gaming'
   | 'social_feed'
   | 'shopping_personal'
+  | 'private_personal'
 
 export interface ClassificationResult {
   isProductive: boolean

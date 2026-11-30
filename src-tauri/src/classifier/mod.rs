@@ -29,7 +29,7 @@ use personalization::{OnlineAdapter, PersonalizationState, UserOverrideRule};
 
 const RECENT_BUFFER_CAPACITY: usize = 30;
 
-/// Universal 16-category desktop taxonomy (12 productive + 4 non-productive).
+/// Universal 17-category desktop taxonomy (12 productive + 5 non-productive).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityCategory {
@@ -49,6 +49,7 @@ pub enum ActivityCategory {
     Gaming,
     SocialFeed,
     ShoppingPersonal,
+    PrivatePersonal,
 }
 
 impl ActivityCategory {
@@ -69,6 +70,7 @@ impl ActivityCategory {
         Self::Gaming,
         Self::SocialFeed,
         Self::ShoppingPersonal,
+        Self::PrivatePersonal,
     ];
 
     #[inline]
@@ -95,6 +97,7 @@ impl ActivityCategory {
             Self::Gaming => 13,
             Self::SocialFeed => 14,
             Self::ShoppingPersonal => 15,
+            Self::PrivatePersonal => 16,
         }
     }
 
@@ -116,6 +119,7 @@ impl ActivityCategory {
             Self::Gaming => "gaming",
             Self::SocialFeed => "social_feed",
             Self::ShoppingPersonal => "shopping_personal",
+            Self::PrivatePersonal => "private_personal",
         }
     }
 
@@ -137,6 +141,7 @@ impl ActivityCategory {
             Self::Gaming => "Gaming",
             Self::SocialFeed => "Social Feed",
             Self::ShoppingPersonal => "Shopping & Personal",
+            Self::PrivatePersonal => "Private & Personal",
         }
     }
 
@@ -158,6 +163,7 @@ impl ActivityCategory {
             "gaming" => Some(Self::Gaming),
             "social_feed" | "socialfeed" => Some(Self::SocialFeed),
             "shopping_personal" | "shoppingpersonal" => Some(Self::ShoppingPersonal),
+            "private_personal" | "privatepersonal" | "private" => Some(Self::PrivatePersonal),
             _ => None,
         }
     }
@@ -185,7 +191,8 @@ impl ActivityCategory {
             Self::Entertainment
             | Self::Gaming
             | Self::SocialFeed
-            | Self::ShoppingPersonal => ContentType::BrowserContent,
+            | Self::ShoppingPersonal
+            | Self::PrivatePersonal => ContentType::BrowserContent,
         }
     }
 }
@@ -585,11 +592,23 @@ impl ActivityClassifier {
         }
 
         if record_in_ring {
+            let is_private = result.category == ActivityCategory::PrivatePersonal;
+            let safe_title: String = if is_private {
+                "[Private — hidden]".to_string()
+            } else {
+                window_title.chars().take(120).collect()
+            };
+            let safe_url = if is_private {
+                None
+            } else {
+                url.map(ToString::to_string)
+            };
+
             if let Ok(mut ring) = self.recent.lock() {
                 // Collapse duplicate consecutive entries for the same window + stage
                 let is_dup = ring.front().is_some_and(|head| {
                     head.app_name == app_name
-                        && head.window_title == window_title
+                        && head.window_title == safe_title
                         && head.stage == stage
                 });
                 if !is_dup {
@@ -599,8 +618,8 @@ impl ActivityClassifier {
                     ring.push_front(RecentClassificationEntry {
                         timestamp: Utc::now().to_rfc3339(),
                         app_name: app_name.to_string(),
-                        window_title: window_title.chars().take(120).collect(),
-                        url: url.map(ToString::to_string),
+                        window_title: safe_title,
+                        url: safe_url,
                         stage: stage.to_string(),
                         result: result.clone(),
                     });
@@ -769,6 +788,52 @@ mod tests {
         );
         assert!(!r.is_productive, "Shopping cart must be non-productive: {r:?}");
         assert_eq!(r.category, ActivityCategory::ShoppingPersonal);
+    }
+
+    #[test]
+    fn drops_private_messengers_banking_and_redacts_ring_buffer() {
+        let clf = ActivityClassifier::load_embedded().expect("embedded model");
+        let empty_ctx = CachedContext::default();
+
+        for (app, title, url) in [
+            ("WhatsApp", "(3) WhatsApp — Mom", None),
+            ("Google Chrome", "(2) WhatsApp Web - Google Chrome", Some("https://web.whatsapp.com/")),
+            ("Telegram", "Telegram — Family Group (5)", None),
+            ("Google Chrome", "HDFC Bank NetBanking — Account Summary - Google Chrome", Some("https://netbanking.hdfcbank.com/netbanking/")),
+            ("Google Chrome", "MyChart Patient Portal — Lab Results - Google Chrome", Some("https://mychart.hospital.org/MyChart/Home")),
+        ] {
+            let r = clf.classify_with_context(app, title, url, None, &empty_ctx, "test", true);
+            assert!(
+                !r.is_productive && matches!(r.decision, IngestionDecision::DropNonProductive),
+                "private activity must be non-productive and dropped ({app} | {title}): {r:?}"
+            );
+            assert_eq!(
+                r.category,
+                ActivityCategory::PrivatePersonal,
+                "private activity must classify as PrivatePersonal ({app} | {title}): {r:?}"
+            );
+        }
+
+        // Verify RAM ring buffer redacted private window titles & URLs
+        let recent = clf.recent_classifications();
+        assert!(!recent.is_empty());
+        for entry in recent {
+            assert_eq!(entry.window_title, "[Private — hidden]");
+            assert!(entry.url.is_none());
+        }
+
+        // Work communication (Slack) must remain productive Communication
+        let slack = clf.classify_with_context(
+            "Slack",
+            "#engineering - TaskFlow HQ - Slack",
+            Some("https://app.slack.com/client/T123/C456"),
+            None,
+            &empty_ctx,
+            "test",
+            false,
+        );
+        assert!(slack.is_productive, "Slack work channel must stay productive: {slack:?}");
+        assert_eq!(slack.category, ActivityCategory::Communication);
     }
 
     #[test]

@@ -133,6 +133,10 @@ def build_distilled_vocab() -> Tuple[List[str], np.ndarray, np.ndarray, np.ndarr
         "gameplay", "walkthrough", "speedrun", "playthrough", "vlog", "prank", "memes", "meme",
         "wishlist", "checkout", "cart", "shipping", "delivery", "coupon", "flashcards", "syllabus",
         "lecture", "tutorial", "masterclass", "course", "huddle", "webinar", "unmute",
+        "whatsapp", "telegram", "signal", "messenger", "imessage", "wechat", "viber", "snapchat",
+        "netbanking", "banking", "venmo", "zelle", "paytm", "phonepe", "hdfc", "icici", "sbi",
+        "mychart", "patient", "prescription", "telehealth", "practo", "zocdoc", "tinder",
+        "bumble", "hinge", "digilocker", "aadhaar", "passport", "revolut", "monzo", "encrypted",
     ]
     existing_set = {tok for _, tok in candidates}
     selected_words: List[str] = [tok for _, tok in candidates[: MAX_VOCAB - len(extra_terms)]]

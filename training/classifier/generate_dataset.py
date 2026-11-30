@@ -720,6 +720,54 @@ def gen_shopping_personal(rng: random.Random, val_split: bool = False) -> Dict:
     return {"app_name": app, "window_title": title, "url": url, "content": content, "category": "shopping_personal", "is_productive": 0}
 
 
+def gen_private_personal(rng: random.Random, val_split: bool = False) -> Dict:
+    contacts = ["Mom", "Dad", "Family Group", "College Friends", "Roommates", "Alex", "Priya", "Weekend Trip Group"]
+    items_train = [
+        ("WhatsApp", "WhatsApp", None),
+        ("WhatsApp.exe", "({num}) WhatsApp — {contact}", None),
+        ("browser", "({num}) WhatsApp Web", "https://web.whatsapp.com/"),
+        ("browser", "WhatsApp — {contact}", "https://web.whatsapp.com/"),
+        ("Telegram", "Telegram — {contact} ({num})", None),
+        ("browser", "Telegram Web — {contact}", "https://web.telegram.org/k/"),
+        ("Signal", "Signal — {contact}", None),
+        ("browser", "Messenger | Facebook — {contact}", "https://www.messenger.com/t/{num}"),
+        ("Messages", "Messages — {contact} (iMessage)", None),
+        ("browser", "HDFC Bank NetBanking — Account Summary", "https://netbanking.hdfcbank.com/netbanking/"),
+        ("browser", "Chase Online Banking — Checking & Credit Card", "https://secure.chase.com/web/auth/dashboard"),
+        ("browser", "ICICI Internet Banking — Fund Transfer UPI", "https://infinity.icicibank.com/corp/AuthenticationController"),
+        ("browser", "MyChart Patient Portal — Lab Results & Appointments", "https://mychart.hospital.org/MyChart/Home"),
+        ("browser", "Google Photos — Family Vacation Album", "https://photos.google.com/albums"),
+        ("browser", "Tinder | Matches & Messages", "https://tinder.com/app/recs"),
+    ]
+    items_val = [
+        ("WeChat", "WeChat — {contact}", None),
+        ("Snapchat", "Snapchat — Chat with {contact}", None),
+        ("browser", "Venmo — Send & Request Money", "https://account.venmo.com/pay"),
+        ("browser", "SBI Online Banking — Savings Account Statement", "https://retail.onlinesbi.sbi/retail/mypage.htm"),
+        ("browser", "Bank of America Online Banking — Personal Accounts", "https://secure.bankofamerica.com/myaccounts/"),
+        ("browser", "iCloud Photos — Personal Library", "https://www.icloud.com/photos/"),
+        ("browser", "Bumble — Date Matches & Chat", "https://bumble.com/app"),
+        ("browser", "Telehealth Patient Portal — Prescription Refill", "https://portal.clinic.org/patient/prescriptions"),
+    ]
+    snippets = [
+        "{contact} | online | last seen today at 10:42 PM | End-to-end encrypted | Type a message | Voice message 0:18",
+        "Available Balance: $4,218.50 | Savings Account ****4821 | Credit Card Statement | UPI / Wire Transfer | Recent Transactions",
+        "Patient Portal: Lab Results Ready | Upcoming Doctor Appointment | Prescription Refill | Health Insurance Member ID",
+        "Personal Photo Library | Shared Album: Weekend Trip | 148 photos | Memories | Private Vault",
+    ]
+    app_kind, t_tpl, u_tpl = rng.choice(items_val if val_split else items_train)
+    contact = rng.choice(contacts)
+    num = rng.randint(1, 24)
+    rendered = t_tpl.format(contact=contact, num=num)
+    if app_kind == "browser":
+        app, title = browser_title(rng, rendered)
+    else:
+        app, title = app_kind, rendered
+    url = u_tpl.format(num=num) if u_tpl else None
+    content = add_ocr_noise(rng, rng.choice(snippets).format(contact=contact)) if rng.random() < 0.60 else None
+    return {"app_name": app, "window_title": title, "url": url, "content": content, "category": "private_personal", "is_productive": 0}
+
+
 CATEGORY_GENERATORS = {
     "coding": gen_coding,
     "terminal": gen_terminal,
@@ -737,6 +785,7 @@ CATEGORY_GENERATORS = {
     "gaming": gen_gaming,
     "social_feed": gen_social_feed,
     "shopping_personal": gen_shopping_personal,
+    "private_personal": gen_private_personal,
 }
 
 
@@ -1033,6 +1082,13 @@ UNSEEN_HOLDOUT_TEMPLATES: List[Tuple[str, str, Optional[str], Optional[str], str
     ("Google Chrome", "Booking.com — Top Rated Hotels in Kyoto for Vacation - Google Chrome", "https://www.booking.com/city/jp/kyoto.html", "Free Cancellation | 3 nights $480 | Guest Review Score 9.1 | Reserve", "shopping_personal", 0),
     ("Google Chrome", "Uber Eats — Order Thai Takeout Delivery - Google Chrome", "https://www.ubereats.com/checkout", "Your Cart (2 items) | Delivery Fee $2.99 | Tip | Place Order", "shopping_personal", 0),
     ("Google Chrome", "Shein — Summer Jackets Flash Sale & Wishlist - Google Chrome", "https://www.shein.com/flash-sale", "60% OFF | Add to Bag | Free Shipping | Coupon Applied", "shopping_personal", 0),
+
+    ("Viber", "Viber — Family Chat (3 unread)", None, "last seen 5 mins ago | End-to-end encrypted | Voice message | Type a message", "private_personal", 0),
+    ("Google Chrome", "Revolut — Personal Bank Account & Card Balance - Google Chrome", "https://app.revolut.com/home", "Available Balance: £2,840.10 | Personal Card ****1290 | Recent Transfers", "private_personal", 0),
+    ("Google Chrome", "Monzo Online Banking — Savings Pot & Statements - Google Chrome", "https://web.monzo.com/accounts", "Checking Account | Direct Debits | Personal Monthly Statement", "private_personal", 0),
+    ("Google Chrome", "Practo — Book Doctor Appointment & Lab Test Results - Google Chrome", "https://www.practo.com/patient/records", "Medical Record | Lab Results | Upcoming Clinic Visit | Prescription", "private_personal", 0),
+    ("Google Chrome", "Hinge — Dating Profile & Matches - Google Chrome", "https://hinge.co/matches", "New Match | Liked your photo | Send a message", "private_personal", 0),
+    ("Google Chrome", "DigiLocker — Issued Personal Identity Documents - Google Chrome", "https://www.digilocker.gov.in/issued-documents", "Aadhaar Card | Driving License | Passport Verification | Personal Vault", "private_personal", 0),
 ]
 
 

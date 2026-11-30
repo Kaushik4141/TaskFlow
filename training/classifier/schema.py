@@ -23,10 +23,10 @@ APP_DIM = 64          # First 64 PCA-ordered dims of EMBED_DIM
 CTX_HADAMARD_DIM = 40 # First 40 PCA-ordered dims for element-wise event*ctx interaction
 CTX_SCALAR_DIM = 8
 CTX_FEAT_DIM = CTX_SCALAR_DIM + CTX_HADAMARD_DIM  # 48
-STRUCT_FEAT_DIM = 24
-INPUT_DIM = APP_DIM + EMBED_DIM + EMBED_DIM + CTX_FEAT_DIM + STRUCT_FEAT_DIM  # 64+96+96+48+24 = 328
+STRUCT_FEAT_DIM = 25
+INPUT_DIM = APP_DIM + EMBED_DIM + EMBED_DIM + CTX_FEAT_DIM + STRUCT_FEAT_DIM  # 64+96+96+48+25 = 329
 HIDDEN_DIM = 128
-NUM_CATEGORIES = 16
+NUM_CATEGORIES = 17
 HASH_BUCKETS = 12288
 
 # FNV-1a 64-bit constants (exact unsigned 64-bit arithmetic)
@@ -35,7 +35,7 @@ FNV_PRIME = 0x100000001B3
 MASK64 = 0xFFFFFFFFFFFFFFFF
 
 # ---------------------------------------------------------------------------
-# Universal 16-Category Desktop Taxonomy (12 Productive + 4 Non-Productive)
+# Universal 17-Category Desktop Taxonomy (12 Productive + 5 Non-Productive)
 # ---------------------------------------------------------------------------
 CATEGORIES: Tuple[str, ...] = (
     # Productive (0..11)
@@ -51,16 +51,17 @@ CATEGORIES: Tuple[str, ...] = (
     "communication",
     "data_finance",
     "operations",
-    # Non-Productive (12..15)
+    # Non-Productive (12..16)
     "entertainment",
     "gaming",
     "social_feed",
     "shopping_personal",
+    "private_personal",
 )
 
 CATEGORY_TO_ID: Dict[str, int] = {name: idx for idx, name in enumerate(CATEGORIES)}
 PRODUCTIVE_CATEGORY_IDS = frozenset(range(12))
-NON_PRODUCTIVE_CATEGORY_IDS = frozenset(range(12, 16))
+NON_PRODUCTIVE_CATEGORY_IDS = frozenset(range(12, 17))
 
 # ---------------------------------------------------------------------------
 # Lexicons for the 24 Continuous Structural Signals (mirrored in features.rs)
@@ -240,6 +241,27 @@ SHOPPING_MARKERS = (
     "target.com", "bestbuy", "zomato", "swiggy", "doordash", "ubereats",
     "airbnb", "booking.com", "expedia", "flights to", "price:",
     "amazon.com/dp/", "amazon.in/dp/", "/cart", "/checkout",
+)
+
+PRIVATE_PERSONAL_MARKERS = (
+    # Personal messengers & private chat UI
+    "whatsapp", "web.whatsapp", "telegram", "signal", "imessage", "wechat",
+    "viber", "snapchat", "facebook messenger", "messenger.com",
+    "last seen", "end-to-end encrypted", "voice message", "missed voice call",
+    "typing...", "online now", "family group", "mom", "dad",
+    # Personal banking, wallets & UPI
+    "netbanking", "online banking", "internet banking", "mobile banking",
+    "bank account", "available balance", "savings account", "checking account",
+    "credit card statement", "wire transfer", "upi", "paytm", "phonepe",
+    "gpay", "venmo", "zelle", "cashapp", "hdfcbank", "icicibank", "onlinesbi",
+    "chase.com", "bankofamerica", "wellsfargo", "revolut", "monzo",
+    # Healthcare, medical & insurance portals
+    "mychart", "patient portal", "lab results", "test results", "prescription",
+    "medical record", "doctor appointment", "health insurance", "telehealth",
+    "practo", "zocdoc", "pharmacy",
+    # Dating, personal photos & identity vaults
+    "tinder", "bumble", "hinge", "okcupid", "google photos", "icloud photos",
+    "apple photos", "digilocker", "aadhaar", "passport", "1password", "bitwarden",
 )
 
 
@@ -488,6 +510,7 @@ def extract_structural_features(
     gaming = _count_hits(combined, GAMING_MARKERS, 2.0)
     social_feed = _count_hits(combined, SOCIAL_FEED_MARKERS, 3.0)
     shopping = _count_hits(combined, SHOPPING_MARKERS, 3.0)
+    private_personal = _count_hits(combined, PRIVATE_PERSONAL_MARKERS, 2.0)
 
     title_len_norm = min(len(window_title) / 120.0, 1.0)
 
@@ -530,6 +553,7 @@ def extract_structural_features(
         shopping,
         title_len_norm,
         ident_density,
+        private_personal,
     ]
     assert len(feats) == STRUCT_FEAT_DIM
     return feats
