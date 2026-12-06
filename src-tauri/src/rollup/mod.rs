@@ -260,6 +260,41 @@ pub async fn run_rollup(
     .await
     .map_err(|err| err.to_string())?;
 
+    // Verbatim anchor extraction: capture exact file paths, URLs, error codes,
+    // CLI commands, tickets, and symbols BEFORE the 72h retention clock nulls
+    // `events.content`, indexing them into `rollup_anchors` and `rollups_fts`.
+    let extracted_anchors = crate::database::anchors::extract_anchors_from_events(&events);
+    let anchors_fts_text = crate::database::anchors::format_anchors_for_fts(&extracted_anchors);
+    if !extracted_anchors.is_empty() {
+        if let Err(err) =
+            crate::database::anchors::record_rollup_anchors(&state.db, &rollup.id, &extracted_anchors)
+                .await
+        {
+            eprintln!("[taskflow:rollup] verbatim anchors indexing error: {err}");
+        }
+    }
+
+    // Quantized semantic embedding (INT8 + 1-bit binary) for offline paraphrase recall
+    let embed_source = format!(
+        "{} {} {} {}",
+        rollup.title,
+        rollup.summary_md,
+        anchors_fts_text,
+        rollup.workstream_slug.as_deref().unwrap_or("")
+    );
+    if let Err(err) = crate::database::vectors::upsert_rollup_embedding(
+        &state.db,
+        &rollup.id,
+        &rollup.window_start,
+        &embed_source,
+        None,
+        None,
+    )
+    .await
+    {
+        eprintln!("[taskflow:rollup] semantic embedding indexing error: {err}");
+    }
+
     // Autonomous graph indexing: index entity relationships in SQLite graph_edges
     if let Err(err) = crate::database::graph::record_rollup_edges(&state.db, &rollup).await {
         eprintln!("[taskflow:rollup] graph edges indexing error: {err}");

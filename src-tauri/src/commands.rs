@@ -577,18 +577,9 @@ pub async fn save_cloud_settings(
 }
 
 #[tauri::command]
-pub async fn sync_cloud_now() -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::new();
-    let resp = client
-        .post("http://127.0.0.1:7878/sync_cloud")
-        .send()
-        .await
-        .map_err(|e| format!("Sidecar connection failed: {}", e))?;
-    let json: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse sync response: {}", e))?;
-    Ok(json)
+pub async fn sync_cloud_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
+    let report = crate::cloud_sync::sync_all_to_supabase(&state.db).await?;
+    serde_json::to_value(report).map_err(|e| format!("Failed to serialize sync report: {e}"))
 }
 
 #[tauri::command]
@@ -604,11 +595,6 @@ pub async fn get_google_oauth_url(state: State<'_, AppState>) -> Result<String, 
 
 #[tauri::command]
 pub async fn sign_out_cloud(state: State<'_, AppState>) -> Result<(), String> {
-    let _ = reqwest::Client::new()
-        .post("http://127.0.0.1:7878/auth/signout")
-        .send()
-        .await;
-    
     let keys = vec![
         "supabase_user_id",
         "supabase_user_email",
@@ -616,6 +602,8 @@ pub async fn sign_out_cloud(state: State<'_, AppState>) -> Result<(), String> {
         "supabase_user_avatar",
         "supabase_access_token",
         "supabase_refresh_token",
+        "supabase_rollup_watermark",
+        "supabase_vault_hashes",
     ];
     for k in keys {
         let _ = sqlx::query("DELETE FROM settings WHERE key = ?1")

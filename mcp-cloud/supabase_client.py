@@ -35,6 +35,7 @@ try:
         encrypt_json,
         decrypt_json,
         blind_identifier,
+        extract_blind_search_tokens,
         get_vault_key,
     )
 except ImportError:
@@ -45,6 +46,7 @@ except ImportError:
             encrypt_json,
             decrypt_json,
             blind_identifier,
+            extract_blind_search_tokens,
             get_vault_key,
         )
     except Exception:
@@ -53,6 +55,7 @@ except ImportError:
         def encrypt_json(d, key=None): return d
         def decrypt_json(d, key=None): return d
         def blind_identifier(i, key=None): return i
+        def extract_blind_search_tokens(*texts, key=None, max_tokens=128): return []
         def get_vault_key(): return b""
 
 
@@ -305,6 +308,20 @@ def compute_file_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _compute_rotated_embedding(text: str) -> Optional[List[float]]:
+    """Compute 384-dim semantic vector and apply client-key orthogonal WHT rotation."""
+    if not text or not text.strip():
+        return None
+    try:
+        import embeddings as tf_emb
+        raw_vec = tf_emb.embed_text_local(text)
+        if sum(v * v for v in raw_vec) <= 1e-6:
+            return None
+        return tf_emb.rotate_embedding_orthogonal(raw_vec, get_vault_key())
+    except Exception:
+        return None
+
+
 # =====================================================================
 # Sync Operations: Push Local Memory to Cloud
 # =====================================================================
@@ -344,8 +361,27 @@ def sync_all_to_supabase() -> Dict[str, Any]:
         except Exception:
             pass
 
-    # 1. Sync Vault Notes & manifest.json
+    # 1. Sync Vault Notes & manifest.json (incremental SHA256 delta check)
     vault = get_vault_path()
+    db_path = get_default_db_path()
+
+    known_hashes: Dict[str, str] = {}
+    last_rollup_watermark = ""
+    if db_path.exists():
+        try:
+            con_meta = sqlite3.connect(str(db_path))
+            cur_meta = con_meta.cursor()
+            cur_meta.execute("SELECT key, value FROM settings WHERE key IN ('supabase_vault_hashes', 'supabase_rollup_watermark')")
+            meta_rows = dict(cur_meta.fetchall())
+            con_meta.close()
+            if meta_rows.get("supabase_vault_hashes"):
+                known_hashes = json.loads(meta_rows["supabase_vault_hashes"])
+            last_rollup_watermark = meta_rows.get("supabase_rollup_watermark", "")
+        except Exception:
+            pass
+
+    updated_hashes = dict(known_hashes)
+
     if vault and vault.exists():
         tf_root = vault / "TaskFlow" if (vault / "TaskFlow").exists() else vault
         notes_batch = []
@@ -355,165 +391,271 @@ def sync_all_to_supabase() -> Dict[str, Any]:
                 raw_text = file_path.read_text(encoding="utf-8", errors="replace")
                 current_hash = compute_file_hash(raw_text)
 
-                embedding = None
-                if embedder:
-                    snippet = (file_path.stem + " " + raw_text)[:1000]
-                    embedding = embedder.embed(snippet)
+                if known_hashes.get(rel_path) == current_hash:
+                    continue
 
-                note_item = {
+                note_item: Dict[str, Any] = {
                     "path": rel_path,
                     "title": encrypt_text(file_path.stem),
                     "content": encrypt_text(raw_text),
-                    "metadata": {"type": "markdown_note", "encrypted": True},
+                    "metadata": {"type": "markdown_note", "encrypted": True, "slug": file_path.stem},
+                    "blind_tokens": extract_blind_search_tokens(file_path.stem, raw_text[:4000]),
                     "file_hash": current_hash,
-                    "embedding": None,  # Prevent plaintext embedding inversion in cloud
+                    "embedding": None,
                 }
                 if user_id:
                     note_item["user_id"] = user_id
                 notes_batch.append(note_item)
+                updated_hashes[rel_path] = current_hash
             except Exception as e:
                 report["errors"].append(f"vault note {file_path.name}: {e}")
 
-        # Add manifest.json if exists
+        # Add manifest.json if changed
         manifest_file = tf_root / "manifest.json"
         if manifest_file.exists():
             try:
                 m_text = manifest_file.read_text(encoding="utf-8")
-                manifest_item = {
-                    "path": "TaskFlow/manifest.json",
-                    "title": encrypt_text("Graph Topology Manifest"),
-                    "content": encrypt_text(m_text),
-                    "metadata": {"type": "manifest", "encrypted": True},
-                    "file_hash": compute_file_hash(m_text),
-                    "embedding": None
-                }
-                if user_id:
-                    manifest_item["user_id"] = user_id
-                notes_batch.append(manifest_item)
+                m_hash = compute_file_hash(m_text)
+                if known_hashes.get("TaskFlow/manifest.json") != m_hash:
+                    manifest_item: Dict[str, Any] = {
+                        "path": "TaskFlow/manifest.json",
+                        "title": encrypt_text("Graph Topology Manifest"),
+                        "content": encrypt_text(m_text),
+                        "metadata": {"type": "manifest", "encrypted": True},
+                        "blind_tokens": [],
+                        "file_hash": m_hash,
+                        "embedding": None,
+                    }
+                    if user_id:
+                        manifest_item["user_id"] = user_id
+                    notes_batch.append(manifest_item)
+                    updated_hashes["TaskFlow/manifest.json"] = m_hash
             except Exception as e:
                 report["errors"].append(f"manifest.json: {e}")
 
+        # Upload in chunks of 100 to avoid oversized payloads
         if notes_batch:
-            try:
-                conflict_col = "user_id,path" if user_id else "path"
-                _supabase_request(
-                    "vault_notes",
-                    method="POST",
-                    data=notes_batch,
-                    params={"on_conflict": conflict_col},
-                    headers_extra={"Prefer": "resolution=merge-duplicates"}
-                )
-                report["vault_notes_uploaded"] = len(notes_batch)
-            except Exception as e:
-                report["errors"].append(f"vault_notes upsert: {e}")
+            conflict_col = "user_id,path" if user_id else "path"
+            for i in range(0, len(notes_batch), 100):
+                chunk = notes_batch[i : i + 100]
+                try:
+                    _supabase_request(
+                        "vault_notes",
+                        method="POST",
+                        data=chunk,
+                        params={"on_conflict": conflict_col},
+                        headers_extra={"Prefer": "resolution=merge-duplicates"},
+                    )
+                    report["vault_notes_uploaded"] += len(chunk)
+                except Exception as e:
+                    report["errors"].append(f"vault_notes upsert batch {i}: {e}")
 
-    # 2. Sync SQLite Rollups (with Vector Embeddings)
-    db_path = get_default_db_path()
+    # 2. Sync SQLite Rollups (Incremental cursor pagination — no LIMIT 500 ceiling!)
+    new_watermark = last_rollup_watermark
     if db_path.exists():
         try:
             con = sqlite3.connect(str(db_path))
             con.row_factory = sqlite3.Row
             cur = con.cursor()
-            cur.execute("""
-                SELECT id, window_start, window_end, title, summary_md,
-                       key_points, apps, resources, workstream_slug, created_at
-                FROM rollups
-                ORDER BY window_start DESC
-                LIMIT 500
-            """)
+
+            # Detect whether optional `anchors` column exists
+            rollup_cols = {row[1] for row in cur.execute("PRAGMA table_info(rollups)").fetchall()}
+            anchors_select = "anchors" if "anchors" in rollup_cols else "'' AS anchors"
+
+            if last_rollup_watermark:
+                cur.execute(
+                    f"""
+                    SELECT id, window_start, window_end, title, summary_md,
+                           key_points, apps, resources, {anchors_select}, workstream_slug, created_at
+                    FROM rollups
+                    WHERE created_at >= ?
+                    ORDER BY created_at ASC
+                    LIMIT 2500
+                    """,
+                    (last_rollup_watermark,),
+                )
+            else:
+                cur.execute(
+                    f"""
+                    SELECT id, window_start, window_end, title, summary_md,
+                           key_points, apps, resources, {anchors_select}, workstream_slug, created_at
+                    FROM rollups
+                    ORDER BY created_at ASC
+                    LIMIT 2500
+                    """
+                )
             rollup_rows = [dict(r) for r in cur.fetchall()]
+
+            def parse_json(val: Any) -> Any:
+                if not val:
+                    return []
+                try:
+                    return json.loads(val)
+                except Exception:
+                    return []
 
             rollups_batch = []
             for r in rollup_rows:
-                emb = None
-                if embedder:
-                    text_for_vec = (r["title"] + " " + r["summary_md"])[:1000]
-                    emb = embedder.embed(text_for_vec)
+                anchors_str = r.get("anchors") or ""
+                anchor_list = [a for a in anchors_str.split(" ") if a]
+                kp_raw = r.get("key_points") or ""
+                apps_raw = r.get("apps") or ""
+                res_raw = r.get("resources") or ""
 
-                def parse_json(val: Any) -> Any:
-                    if not val:
-                        return []
-                    try:
-                        return json.loads(val)
-                    except Exception:
-                        return []
+                blind_toks = extract_blind_search_tokens(
+                    r.get("title"),
+                    anchors_str,
+                    kp_raw,
+                    r.get("summary_md"),
+                    apps_raw,
+                    res_raw,
+                    r.get("workstream_slug"),
+                )
 
-                r_item = {
+                r_item: Dict[str, Any] = {
                     "id": r["id"],
                     "project_slug": r["workstream_slug"],
                     "window_start": r["window_start"],
                     "window_end": r["window_end"],
                     "title": encrypt_text(r["title"]),
                     "summary_md": encrypt_text(r["summary_md"]),
-                    "key_points": encrypt_json(parse_json(r.get("key_points"))),
-                    "apps": encrypt_json(parse_json(r.get("apps"))),
-                    "resources": encrypt_json(parse_json(r.get("resources"))),
-                    "embedding": None,  # Prevent plaintext embedding inversion in cloud
+                    "key_points": encrypt_json(parse_json(kp_raw)),
+                    "apps": encrypt_json(parse_json(apps_raw)),
+                    "resources": encrypt_json(parse_json(res_raw)),
+                    "anchors": encrypt_json(anchor_list),
+                    "blind_tokens": blind_toks,
+                    "embedding": _compute_rotated_embedding(
+                        f"{r.get('title') or ''} {r.get('summary_md') or ''} {anchors_str} {r.get('workstream_slug') or ''}"
+                    ),
                 }
                 if user_id:
                     r_item["user_id"] = user_id
                 rollups_batch.append(r_item)
+                if r.get("created_at") and r["created_at"] > new_watermark:
+                    new_watermark = r["created_at"]
 
-            if rollups_batch:
-                _supabase_request(
-                    "cloud_rollups",
-                    method="POST",
-                    data=rollups_batch,
-                    params={"on_conflict": "id"},
-                    headers_extra={"Prefer": "resolution=merge-duplicates"}
-                )
-                report["rollups_uploaded"] = len(rollups_batch)
+            for i in range(0, len(rollups_batch), 200):
+                chunk = rollups_batch[i : i + 200]
+                try:
+                    _supabase_request(
+                        "cloud_rollups",
+                        method="POST",
+                        data=chunk,
+                        params={"on_conflict": "id"},
+                        headers_extra={"Prefer": "resolution=merge-duplicates"},
+                    )
+                    report["rollups_uploaded"] += len(chunk)
+                except Exception as e:
+                    # Graceful fallback if legacy Supabase schema doesn't yet have `anchors` / `blind_tokens`
+                    legacy_chunk = [
+                        {k: v for k, v in item.items() if k not in ("anchors", "blind_tokens")}
+                        for item in chunk
+                    ]
+                    try:
+                        _supabase_request(
+                            "cloud_rollups",
+                            method="POST",
+                            data=legacy_chunk,
+                            params={"on_conflict": "id"},
+                            headers_extra={"Prefer": "resolution=merge-duplicates"},
+                        )
+                        report["rollups_uploaded"] += len(legacy_chunk)
+                    except Exception as e2:
+                        report["errors"].append(f"cloud_rollups batch {i}: {e2}")
 
-            # 3. Sync SQLite Graph Edges
-            cur.execute("""
+            # 3. Sync SQLite Graph Edges (with deterministic `source_blind` / `target_blind` keys)
+            cur.execute(
+                """
                 SELECT source_entity, target_entity, relation_type, weight, time_bucket, last_seen
                 FROM graph_edges
-                ORDER BY weight DESC
-                LIMIT 1000
-            """)
+                ORDER BY last_seen DESC, weight DESC
+                LIMIT 2000
+                """
+            )
             edge_rows = [dict(r) for r in cur.fetchall()]
             con.close()
 
             encrypted_edges = []
             for edge in edge_rows:
-                e_copy = dict(edge)
-                e_copy["source_entity"] = encrypt_text(e_copy["source_entity"])
-                e_copy["target_entity"] = encrypt_text(e_copy["target_entity"])
+                e_copy: Dict[str, Any] = dict(edge)
+                src_plain = e_copy["source_entity"]
+                tgt_plain = e_copy["target_entity"]
+                e_copy["source_blind"] = blind_identifier(src_plain)
+                e_copy["target_blind"] = blind_identifier(tgt_plain)
+                e_copy["source_entity"] = encrypt_text(src_plain)
+                e_copy["target_entity"] = encrypt_text(tgt_plain)
                 if user_id:
                     e_copy["user_id"] = user_id
                 encrypted_edges.append(e_copy)
 
             if encrypted_edges:
-                conflict_col = "user_id,source_entity,target_entity,relation_type,time_bucket" if user_id else "source_entity,target_entity,relation_type,time_bucket"
-                _supabase_request(
-                    "cloud_graph_edges",
-                    method="POST",
-                    data=encrypted_edges,
-                    params={"on_conflict": conflict_col},
-                    headers_extra={"Prefer": "resolution=merge-duplicates"}
+                conflict_col = (
+                    "user_id,source_blind,target_blind,relation_type,time_bucket"
+                    if user_id
+                    else "source_blind,target_blind,relation_type,time_bucket"
                 )
-                report["graph_edges_uploaded"] = len(encrypted_edges)
+                for i in range(0, len(encrypted_edges), 250):
+                    chunk = encrypted_edges[i : i + 250]
+                    try:
+                        _supabase_request(
+                            "cloud_graph_edges",
+                            method="POST",
+                            data=chunk,
+                            params={"on_conflict": conflict_col},
+                            headers_extra={"Prefer": "resolution=merge-duplicates"},
+                        )
+                        report["graph_edges_uploaded"] += len(chunk)
+                    except Exception:
+                        # Legacy schema fallback
+                        legacy_edges = [
+                            {k: v for k, v in item.items() if k not in ("source_blind", "target_blind")}
+                            for item in chunk
+                        ]
+                        legacy_conflict = (
+                            "user_id,source_entity,target_entity,relation_type,time_bucket"
+                            if user_id
+                            else "source_entity,target_entity,relation_type,time_bucket"
+                        )
+                        try:
+                            _supabase_request(
+                                "cloud_graph_edges",
+                                method="POST",
+                                data=legacy_edges,
+                                params={"on_conflict": legacy_conflict},
+                                headers_extra={"Prefer": "resolution=merge-duplicates"},
+                            )
+                            report["graph_edges_uploaded"] += len(legacy_edges)
+                        except Exception as e2:
+                            report["errors"].append(f"cloud_graph_edges batch {i}: {e2}")
 
         except Exception as e:
             report["errors"].append(f"sqlite sync: {e}")
 
     report["success"] = len(report["errors"]) == 0
 
-    # Record sync stats in SQLite settings
+    # Record sync stats & incremental watermarks in SQLite settings
     if db_path.exists():
         try:
             import datetime
             con = sqlite3.connect(str(db_path))
             cur = con.cursor()
             now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-            cur.execute("""
-                INSERT INTO settings (key, value) VALUES ('supabase_last_sync', ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """, (now_iso,))
-            cur.execute("""
-                INSERT INTO settings (key, value) VALUES ('supabase_last_sync_stats', ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """, (json.dumps(report),))
+            settings_updates = [
+                ("supabase_last_sync", now_iso),
+                ("supabase_last_sync_stats", json.dumps(report)),
+            ]
+            if report["success"]:
+                settings_updates.append(("supabase_vault_hashes", json.dumps(updated_hashes)))
+                if new_watermark:
+                    settings_updates.append(("supabase_rollup_watermark", new_watermark))
+            for k, v in settings_updates:
+                cur.execute(
+                    """
+                    INSERT INTO settings (key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (k, v),
+                )
             con.commit()
             con.close()
         except Exception:
@@ -527,48 +669,103 @@ sync_to_supabase = sync_all_to_supabase
 
 
 # =====================================================================
-# Query Cloud Memory: Sub-15ms Stored Procedure Call
+# Query Cloud Memory: Zero-Hallucination E2EE Hybrid Cloud Retrieval
 # =====================================================================
+
+GROUNDING_DIRECTIVE = (
+    "STRICT GROUNDING CONTRACT: Answer ONLY using facts explicitly stated in the cited [TF-...] records below. "
+    "Cite [TF-YYYY-MM-DD-xxxxxx] IDs inline for every claim. Never invent, extrapolate, or guess file paths, URLs, "
+    "error codes, dates, or commands not present in `Verified Anchors` or `Summary`. If status is `insufficient_evidence`, "
+    "state clearly that no matching TaskFlow memory record was found."
+)
+
+
+def _format_citation_id(window_end: str, rollup_id: str) -> str:
+    date_part = (window_end or "")[:10]
+    if len(date_part) != 10:
+        date_part = "0000-00-00"
+    short_id = "".join(ch for ch in (rollup_id or "") if ch.isalnum())[:6].lower() or "000000"
+    return f"TF-{date_part}-{short_id}"
+
 
 def query_cloud_memory(
     query: Optional[str] = None,
     project: Optional[str] = None,
     time_bucket: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
     limit: int = 5,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Execute scope-first memory query against Supabase pgvector from anywhere in the world."""
+    """Execute zero-hallucination E2EE query against Supabase using HMAC blind tokens + sargable bounds."""
     if not is_supabase_configured():
         return {"error": "Supabase not configured. Set SUPABASE_URL and SUPABASE_KEY."}
 
-    # Embed query if possible
-    query_vec = None
-    try:
-        from embedder import Embedder
-        emb = Embedder()
-        if query:
-            query_vec = emb.embed(query)
-    except Exception:
-        pass
+    query_blind_tokens = extract_blind_search_tokens(query) if query else []
+
+    start_ts: Optional[str] = None
+    end_ts: Optional[str] = None
+    if time_bucket and len(time_bucket) == 7 and "-" in time_bucket:
+        year_s, month_s = time_bucket.split("-", 1)
+        try:
+            import calendar
+            y, m = int(year_s), int(month_s)
+            last_day = calendar.monthrange(y, m)[1]
+            start_ts = f"{y:04d}-{m:02d}-01T00:00:00Z"
+            end_ts = f"{y:04d}-{m:02d}-{last_day:02d}T23:59:59Z"
+        except Exception:
+            pass
+    else:
+        if start_date:
+            start_ts = start_date if "T" in start_date else f"{start_date}T00:00:00Z"
+        if end_date:
+            end_ts = end_date if "T" in end_date else f"{end_date}T23:59:59Z"
+
+    auth_uid, _ = get_authenticated_user()
+    effective_uid = user_id or auth_uid
 
     payload: Dict[str, Any] = {
-        "match_limit": limit,
+        "match_limit": max(1, min(limit, 20)),
         "filter_project": project if project else None,
-        "filter_time_bucket": time_bucket if time_bucket else None,
-        "query_embedding": query_vec
+        "filter_start_ts": start_ts,
+        "filter_end_ts": end_ts,
+        "query_blind_tokens": query_blind_tokens if query_blind_tokens else None,
+        "query_embedding": None,
+        "filter_user_id": effective_uid,
     }
 
     try:
-        # Call PostgreSQL RPC function query_cloud_memory
         rows = _supabase_request("rpc/query_cloud_memory", method="POST", data=payload)
         if not isinstance(rows, list):
             rows = []
 
-        summary_lines = ["### Scoped Cloud Memory Context (Supabase pgvector):"]
+        if not rows:
+            return {
+                "status": "insufficient_evidence",
+                "confidence_tier": "insufficient_evidence",
+                "source": "supabase_e2ee_hybrid_cloud",
+                "scoped_count": 0,
+                "results": [],
+                "grounding_directive": GROUNDING_DIRECTIVE,
+                "context_summary": (
+                    "### Scoped Cloud Memory Context (TaskFlow E2EE Cloud):\n"
+                    "- **Status**: `insufficient_evidence`\n"
+                    "- **Notice**: Zero verified cloud rollups matched your query.\n"
+                    f"- **Instruction**: {GROUNDING_DIRECTIVE}"
+                ),
+            }
+
+        summary_lines = [
+            "### Scoped Cloud Memory Context (TaskFlow E2EE Hybrid Cloud — status: `grounded`):",
+            f"> {GROUNDING_DIRECTIVE}",
+        ]
         results = []
 
         for r in rows:
-            date_str = r.get("window_end", "")[:10]
+            date_str = (r.get("window_end") or "")[:10]
             proj = r.get("project_slug") or "Inbox"
+            rid = r.get("id") or ""
+            citation_id = _format_citation_id(r.get("window_end", ""), rid)
             title = decrypt_text(r.get("title", ""))
             summary = decrypt_text(r.get("summary_md", ""))
 
@@ -578,56 +775,48 @@ def query_cloud_memory(
                 apps = [apps] if apps else []
             tools_str = ", ".join([f"[[Apps/{a}]]" for a in apps if isinstance(a, str)]) if apps else "None"
 
-            summary_lines.append(f"- **[{date_str}] [[Projects/{proj}]] — {title}**")
-            summary_lines.append(f"  - **Summary**: {summary[:250]}...")
+            raw_anchors = r.get("anchors") or []
+            anchors = decrypt_json(raw_anchors) if isinstance(raw_anchors, (list, str)) else raw_anchors
+            if not isinstance(anchors, list):
+                anchors = []
+
+            sim = float(r.get("similarity") or 0.0)
+            tier = "verified_exact" if sim >= 0.65 else "hybrid_high"
+
+            summary_lines.append(f"- **[{citation_id}] [{date_str}] [[Projects/{proj}]] — {title}** *(confidence: `{tier}`)*")
+            summary_lines.append(f"  - **Summary**: {summary[:350]}")
+            if anchors:
+                summary_lines.append(f"  - **Verified Anchors**: `{'`, `'.join(str(a) for a in anchors[:10])}`")
             if apps:
                 summary_lines.append(f"  - **Connected Tools**: {tools_str}")
             summary_lines.append(f"  - **Daily Reference**: [[Memory/Daily/{date_str}]]")
 
             results.append({
-                "id": r.get("id"),
+                "rollup_id": rid,
+                "citation_id": citation_id,
                 "project_slug": proj,
+                "window_start": r.get("window_start"),
+                "window_end": r.get("window_end"),
                 "title": title,
                 "summary_md": summary,
-                "similarity": r.get("similarity"),
-                "date": date_str
+                "verified_anchors": anchors,
+                "connected_tools": [f"[[Apps/{a}]]" for a in apps if isinstance(a, str)],
+                "daily_note_link": f"Memory/Daily/{date_str}",
+                "score": round(sim, 4),
+                "confidence_tier": tier,
             })
 
         return {
-            "source": "supabase_pgvector_cloud",
-            "count": len(results),
+            "status": "grounded",
+            "confidence_tier": results[0]["confidence_tier"] if results else "insufficient_evidence",
+            "source": "supabase_e2ee_hybrid_cloud",
+            "scoped_count": len(results),
             "results": results,
-            "context_summary": "\n".join(summary_lines)
+            "grounding_directive": GROUNDING_DIRECTIVE,
+            "context_summary": "\n".join(summary_lines),
         }
     except Exception as e:
-        # Fallback to direct table query if RPC is not yet created in Supabase
-        try:
-            params = {"select": "id,project_slug,window_start,window_end,title,summary_md,apps", "limit": str(limit)}
-            if project:
-                params["project_slug"] = f"ilike.{project}"
-            if query:
-                params["summary_md"] = f"ilike.%{query}%"
-
-            rows = _supabase_request("cloud_rollups", method="GET", params=params)
-            decrypted_rows = []
-            if isinstance(rows, list):
-                for r in rows:
-                    if isinstance(r, dict):
-                        r_copy = dict(r)
-                        r_copy["title"] = decrypt_text(r.get("title", ""))
-                        r_copy["summary_md"] = decrypt_text(r.get("summary_md", ""))
-                        r_copy["apps"] = decrypt_json(r.get("apps"))
-                        decrypted_rows.append(r_copy)
-                    else:
-                        decrypted_rows.append(r)
-            return {
-                "source": "supabase_table_fallback",
-                "count": len(decrypted_rows),
-                "results": decrypted_rows,
-                "context_summary": f"Retrieved {len(decrypted_rows)} cloud rollups via PostgREST fallback."
-            }
-        except Exception as e2:
-            return {"error": f"Supabase cloud query failed: {e} | Fallback: {e2}"}
+        return {"error": f"Supabase cloud query failed: {e}"}
 
 
 # =====================================================================

@@ -1,25 +1,13 @@
 #!/usr/bin/env python3
-"""TaskFlow Cloud Agent Client — Portable Memory Interface for Hermes & Remote AI Agents.
+"""TaskFlow Cloud Agent Client — Portable Zero-Hallucination Memory Interface for Remote AI Agents.
 
-This module is 100% portable: it requires ZERO external pip packages and communicates
-directly with the TaskFlow Supabase pgvector mirror via standard HTTPS REST.
-
-Can be run directly on any cloud server, Modal container, or imported into Hermes.
-
-Usage:
-    from cloud_agent import CloudMemory
-
-    brain = CloudMemory(supabase_url="https://xyz.supabase.co", supabase_key="sbp_...")
-    
-    # 1. Sub-15ms Scoped Memory Query:
-    result = brain.query("OAuth token bug", project="AuthService")
-    print(result["context_summary"])
-
-    # 2. Get Zero-Hop Knowledge Topology:
-    manifest = brain.get_manifest()
+100% portable (zero required pip packages beyond optional `cryptography` for E2EE):
+communicates directly with the TaskFlow Supabase mirror via HTTPS REST using
+HMAC-SHA256 blinded search tokens + sargable timestamp bounds + Fernet E2EE decryption.
 """
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import sys
@@ -30,19 +18,37 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
-    from crypto import decrypt_text, decrypt_json
+    from crypto import decrypt_text, decrypt_json, blind_identifier, extract_blind_search_tokens
 except ImportError:
     try:
-        from .crypto import decrypt_text, decrypt_json
+        from .crypto import decrypt_text, decrypt_json, blind_identifier, extract_blind_search_tokens
     except Exception:
         def decrypt_text(t, key=None): return t
         def decrypt_json(d, key=None): return d
+        def blind_identifier(i, key=None): return i
+        def extract_blind_search_tokens(*texts, key=None, max_tokens=128): return []
+
+
+GROUNDING_DIRECTIVE = (
+    "STRICT GROUNDING CONTRACT: Answer ONLY using facts explicitly stated in the cited [TF-...] records below. "
+    "Cite [TF-YYYY-MM-DD-xxxxxx] IDs inline for every claim. Never invent, extrapolate, or guess file paths, URLs, "
+    "error codes, dates, or commands not present in `Verified Anchors` or `Summary`. If status is `insufficient_evidence`, "
+    "state clearly that no matching TaskFlow memory record was found."
+)
+
+
+def _format_citation_id(window_end: str, rollup_id: str) -> str:
+    date_part = (window_end or "")[:10]
+    if len(date_part) != 10:
+        date_part = "0000-00-00"
+    short_id = "".join(ch for ch in (rollup_id or "") if ch.isalnum())[:6].lower() or "000000"
+    return f"TF-{date_part}-{short_id}"
 
 
 def find_credentials() -> tuple[Optional[str], Optional[str]]:
     """Resolve Supabase URL and Key from env or .env files."""
     url = os.environ.get("SUPABASE_URL")
-    key = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_ANON_KEY")
+    key = os.environ.get("SUPABASE_KEY") or os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_ANON_KEY")
     if not url or not key:
         search_paths = [
             Path(".env"),
@@ -73,10 +79,10 @@ class CloudMemory:
     ) -> None:
         disc_url, disc_key = find_credentials()
         self.url = (supabase_url or disc_url or "").rstrip("/")
-        self.key = (supabase_key or disc_key or "")
+        self.key = supabase_key or disc_key or ""
         self.user_id = user_id or os.environ.get("TASKFLOW_USER_ID") or os.environ.get("SUPABASE_USER_ID")
         self.token = user_token or os.environ.get("SUPABASE_ACCESS_TOKEN")
-        
+
         if not self.url or not self.key:
             raise ValueError(
                 "Supabase URL and Key are required. Pass them to CloudMemory(...) "
@@ -88,7 +94,7 @@ class CloudMemory:
         endpoint: str,
         method: str = "GET",
         data: Optional[Any] = None,
-        params: Optional[Dict[str, str]] = None
+        params: Optional[Dict[str, str]] = None,
     ) -> Any:
         path = endpoint.lstrip("/")
         full_url = f"{self.url}/rest/v1/{path}"
@@ -123,43 +129,83 @@ class CloudMemory:
         query: Optional[str] = None,
         project: Optional[str] = None,
         time_bucket: Optional[str] = None,
-        limit: int = 5
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        limit: int = 5,
     ) -> Dict[str, Any]:
-        """Execute a scope-first query against cloud rollups in Supabase."""
-        payload = {
-            "match_limit": limit,
-            "filter_project": project,
-            "filter_time_bucket": time_bucket,
-            "query_embedding": None,  # Handled by pgvector RPC or PostgREST fallback
+        """Execute a zero-hallucination E2EE query against cloud rollups in Supabase."""
+        query_blind_tokens = extract_blind_search_tokens(query) if query else []
+
+        start_ts: Optional[str] = None
+        end_ts: Optional[str] = None
+        if time_bucket and len(time_bucket) == 7 and "-" in time_bucket:
+            year_s, month_s = time_bucket.split("-", 1)
+            try:
+                y, m = int(year_s), int(month_s)
+                last_day = calendar.monthrange(y, m)[1]
+                start_ts = f"{y:04d}-{m:02d}-01T00:00:00Z"
+                end_ts = f"{y:04d}-{m:02d}-{last_day:02d}T23:59:59Z"
+            except Exception:
+                pass
+        else:
+            if start_date:
+                start_ts = start_date if "T" in start_date else f"{start_date}T00:00:00Z"
+            if end_date:
+                end_ts = end_date if "T" in end_date else f"{end_date}T23:59:59Z"
+
+        query_vec = None
+        if query:
+            try:
+                import embeddings as tf_emb
+                from crypto import get_vault_key
+                raw_q_vec = tf_emb.embed_text_local(query)
+                if sum(v * v for v in raw_q_vec) > 1e-6:
+                    query_vec = tf_emb.rotate_embedding_orthogonal(raw_q_vec, get_vault_key())
+            except Exception:
+                query_vec = None
+
+        payload: Dict[str, Any] = {
+            "match_limit": max(1, min(limit, 20)),
+            "filter_project": project if project else None,
+            "filter_start_ts": start_ts,
+            "filter_end_ts": end_ts,
+            "query_blind_tokens": query_blind_tokens if query_blind_tokens else None,
+            "query_embedding": query_vec,
         }
         if self.user_id:
             payload["filter_user_id"] = self.user_id
 
-        try:
-            rows = self._request("rpc/query_cloud_memory", method="POST", data=payload)
-            if not isinstance(rows, list):
-                rows = []
-        except Exception:
-            # Fallback to direct table query
-            params = {
-                "select": "id,project_slug,window_start,window_end,title,summary_md,apps",
-                "limit": str(limit),
-                "order": "window_start.desc"
-            }
-            if self.user_id:
-                params["user_id"] = f"eq.{self.user_id}"
-            if project:
-                params["project_slug"] = f"ilike.{project}"
-            if query:
-                params["summary_md"] = f"ilike.%{query}%"
-            rows = self._request("cloud_rollups", method="GET", params=params)
+        rows = self._request("rpc/query_cloud_memory", method="POST", data=payload)
+        if not isinstance(rows, list):
+            rows = []
 
-        summary_lines = ["### Cloud Memory Context (24/7 Supabase Mirror):"]
+        if not rows:
+            return {
+                "status": "insufficient_evidence",
+                "confidence_tier": "insufficient_evidence",
+                "source": "supabase_cloud_mirror",
+                "scoped_count": 0,
+                "results": [],
+                "grounding_directive": GROUNDING_DIRECTIVE,
+                "context_summary": (
+                    "### Cloud Memory Context (24/7 Supabase Mirror):\n"
+                    "- **Status**: `insufficient_evidence`\n"
+                    "- **Notice**: Zero verified cloud rollups matched your query.\n"
+                    f"- **Instruction**: {GROUNDING_DIRECTIVE}"
+                ),
+            }
+
+        summary_lines = [
+            "### Cloud Memory Context (24/7 Supabase Mirror — status: `grounded`):",
+            f"> {GROUNDING_DIRECTIVE}",
+        ]
         results = []
 
         for r in rows:
             date_str = (r.get("window_end") or "")[:10]
             proj = r.get("project_slug") or "Inbox"
+            rid = r.get("id") or ""
+            citation_id = _format_citation_id(r.get("window_end", ""), rid)
             title = decrypt_text(r.get("title", ""))
             summary = decrypt_text(r.get("summary_md", ""))
 
@@ -169,60 +215,131 @@ class CloudMemory:
                 apps = [apps] if apps else []
             tools_str = ", ".join([f"[[Apps/{a}]]" for a in apps if isinstance(a, str)]) if apps else "None"
 
-            summary_lines.append(f"- **[{date_str}] [[Projects/{proj}]] — {title}**")
-            summary_lines.append(f"  - **Summary**: {summary[:250]}...")
+            raw_anchors = r.get("anchors") or []
+            anchors = decrypt_json(raw_anchors) if isinstance(raw_anchors, (list, str)) else raw_anchors
+            if not isinstance(anchors, list):
+                anchors = []
+
+            sim = float(r.get("similarity") or 0.0)
+            tier = "verified_exact" if sim >= 0.65 else "hybrid_high"
+
+            summary_lines.append(f"- **[{citation_id}] [{date_str}] [[Projects/{proj}]] — {title}** *(confidence: `{tier}`)*")
+            summary_lines.append(f"  - **Summary**: {summary[:350]}")
+            if anchors:
+                summary_lines.append(f"  - **Verified Anchors**: `{'`, `'.join(str(a) for a in anchors[:10])}`")
             if apps:
                 summary_lines.append(f"  - **Connected Tools**: {tools_str}")
             summary_lines.append(f"  - **Daily Reference**: [[Memory/Daily/{date_str}]]")
 
             results.append({
-                "id": r.get("id"),
+                "rollup_id": rid,
+                "citation_id": citation_id,
                 "project_slug": proj,
+                "window_start": r.get("window_start"),
+                "window_end": r.get("window_end"),
                 "title": title,
                 "summary_md": summary,
-                "date": date_str
+                "verified_anchors": anchors,
+                "connected_tools": [f"[[Apps/{a}]]" for a in apps if isinstance(a, str)],
+                "daily_note_link": f"Memory/Daily/{date_str}",
+                "score": round(sim, 4),
+                "confidence_tier": tier,
             })
 
         return {
+            "status": "grounded",
+            "confidence_tier": results[0]["confidence_tier"] if results else "insufficient_evidence",
             "source": "supabase_cloud_mirror",
-            "count": len(results),
+            "scoped_count": len(results),
             "results": results,
-            "context_summary": "\n".join(summary_lines)
+            "grounding_directive": GROUNDING_DIRECTIVE,
+            "context_summary": "\n".join(summary_lines),
         }
 
     def get_manifest(self) -> Dict[str, Any]:
-        """Read the Graph Topology Manifest from the cloud mirror for zero-hop routing."""
+        """Read and decrypt the Graph Topology Manifest from the cloud mirror."""
         params = {"path": "eq.TaskFlow/manifest.json", "select": "content"}
         if self.user_id:
             params["user_id"] = f"eq.{self.user_id}"
         rows = self._request("vault_notes", method="GET", params=params)
         if rows and isinstance(rows, list):
             try:
-                return json.loads(rows[0].get("content", "{}"))
+                raw_content = decrypt_text(rows[0].get("content", ""))
+                return json.loads(raw_content or "{}")
             except Exception:
                 pass
         return {"error": "manifest.json not found in cloud mirror"}
 
-    def read_project(self, project_slug: str, max_lines: int = 40) -> Dict[str, Any]:
-        """Read executive abstract of a project workstream note."""
-        params = {"title": f"eq.{project_slug}", "select": "title,content,path"}
+    def read_project(self, project_slug: str, max_lines: int = 50) -> Dict[str, Any]:
+        """Read and decrypt executive abstract of a project workstream note by plaintext path."""
+        params = {"path": f"ilike.TaskFlow/Projects/{project_slug}.md", "select": "title,content,path"}
         if self.user_id:
             params["user_id"] = f"eq.{self.user_id}"
         rows = self._request("vault_notes", method="GET", params=params)
         if not rows:
             return {"error": f"Project '{project_slug}' not found in cloud mirror"}
-        content = rows[0].get("content", "")
-        lines = content.splitlines()[:max_lines]
+        title = decrypt_text(rows[0].get("title", "")) or project_slug
+        content = decrypt_text(rows[0].get("content", ""))
+        lines = content.splitlines()
         return {
-            "title": rows[0].get("title"),
+            "slug": title,
+            "title": title,
             "path": rows[0].get("path"),
-            "content": "\n".join(lines)
+            "total_lines": len(lines),
+            "truncated": len(lines) > max_lines,
+            "content": "\n".join(lines[:max_lines]),
         }
+
+    def read_vault_note_by_path(self, rel_path: str) -> Dict[str, Any]:
+        """Read and decrypt any mirrored vault Markdown note (e.g. Daily or Monthly digest)."""
+        params = {"path": f"eq.{rel_path}", "select": "title,content,path"}
+        if self.user_id:
+            params["user_id"] = f"eq.{self.user_id}"
+        rows = self._request("vault_notes", method="GET", params=params)
+        if not rows:
+            return {"exists": False, "path": rel_path}
+        return {
+            "exists": True,
+            "path": rows[0].get("path"),
+            "title": decrypt_text(rows[0].get("title", "")),
+            "content": decrypt_text(rows[0].get("content", "")),
+        }
+
+    def get_connected_graph(self, entity: str, time_bucket: Optional[str] = None, limit: int = 10) -> List[Dict[str, Any]]:
+        """Query E2EE cloud_graph_edges using deterministic HMAC blind identifiers."""
+        b_id = blind_identifier(entity)
+        params: Dict[str, str] = {
+            "or": f"(source_blind.eq.{b_id},target_blind.eq.{b_id})",
+            "select": "source_blind,source_entity,target_entity,relation_type,weight,last_seen",
+            "order": "weight.desc",
+            "limit": str(min(max(limit, 1), 50)),
+        }
+        if self.user_id:
+            params["user_id"] = f"eq.{self.user_id}"
+        if time_bucket:
+            params["time_bucket"] = f"eq.{time_bucket}"
+
+        rows = self._request("cloud_graph_edges", method="GET", params=params)
+        if not isinstance(rows, list):
+            return []
+
+        edges = []
+        for r in rows:
+            src = decrypt_text(r.get("source_entity", ""))
+            tgt = decrypt_text(r.get("target_entity", ""))
+            neighbor = tgt if r.get("source_blind") == b_id or src == entity else src
+            edges.append({
+                "target_entity": neighbor,
+                "relation_type": r.get("relation_type"),
+                "weight": r.get("weight"),
+                "last_seen": r.get("last_seen"),
+            })
+        return edges
 
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Hermes Cloud Agent Memory Client")
+    parser = argparse.ArgumentParser(description="TaskFlow Cloud Agent Memory Client")
     parser.add_argument("--query", type=str, help="Search memory")
     parser.add_argument("--project", type=str, help="Filter project")
     parser.add_argument("--manifest", action="store_true", help="Print topology manifest")

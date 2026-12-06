@@ -196,7 +196,145 @@ def test_mcp_stdio_protocol():
         proc.wait(timeout=2)
 
 
+def test_hybrid_fts_scale_and_abstention():
+    print("\n=== Testing Hybrid GraphRAG (FTS5 + Verbatim Anchors + Scale >100 + Abstention) ===")
+    import sqlite3
+    import crypto
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="taskflow_hybrid_db_"))
+    db_file = temp_dir / "taskflow.sqlite"
+    prev_db = os.environ.get("TASKFLOW_DB")
+    os.environ["TASKFLOW_DB"] = str(db_file)
+
+    try:
+        con = sqlite3.connect(str(db_file))
+        cur = con.cursor()
+        cur.executescript(
+            """
+            CREATE TABLE rollups (
+                id TEXT PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                window_end TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary_md TEXT NOT NULL,
+                key_points TEXT,
+                apps TEXT,
+                resources TEXT,
+                anchors TEXT DEFAULT '',
+                workstream_slug TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE rollup_anchors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                rollup_id TEXT NOT NULL,
+                anchor_type TEXT NOT NULL,
+                verbatim_value TEXT NOT NULL,
+                normalized_value TEXT NOT NULL,
+                event_timestamp TEXT NOT NULL
+            );
+            CREATE INDEX idx_rollup_anchors_norm ON rollup_anchors(normalized_value);
+            CREATE TABLE rollup_entities (
+                entity_id TEXT NOT NULL,
+                rollup_id TEXT NOT NULL,
+                entity_kind TEXT NOT NULL,
+                window_start TEXT NOT NULL,
+                PRIMARY KEY (entity_id, rollup_id)
+            );
+            CREATE TABLE graph_edges (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                source_entity TEXT NOT NULL,
+                target_entity TEXT NOT NULL,
+                relation_type TEXT NOT NULL,
+                weight REAL NOT NULL DEFAULT 1.0,
+                time_bucket TEXT NOT NULL,
+                last_seen TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE rollups_fts USING fts5(
+                title, anchors, key_points, summary_md, apps, resources,
+                content='rollups', content_rowid='rowid',
+                tokenize="unicode61 tokenchars '_-./:#'"
+            );
+            CREATE TRIGGER rollups_fts_ai AFTER INSERT ON rollups BEGIN
+                INSERT INTO rollups_fts(rowid, title, anchors, key_points, summary_md, apps, resources)
+                VALUES (new.rowid, new.title, coalesce(new.anchors, ''), coalesce(new.key_points, ''), new.summary_md, coalesce(new.apps, ''), coalesce(new.resources, ''));
+            END;
+            """
+        )
+
+        # Insert old needle (#0) buried beneath 140 newer rollups
+        cur.execute(
+            """
+            INSERT INTO rollups (id, task_id, window_start, window_end, title, summary_md, key_points, apps, resources, anchors, workstream_slug, created_at)
+            VALUES ('needle-99a1', 't1', '2025-02-14T08:00:00Z', '2025-02-14T08:10:00Z',
+                    'Resolved Windows PDB linker overflow',
+                    'Switched verification pipeline to cargo check --lib',
+                    '["pdb limit"]', '["Alacritty"]', '[]', 'LNK1318 src-tauri/Cargo.toml', 'TaskFlow', '2025-02-14T08:10:00Z')
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO rollup_anchors (rollup_id, anchor_type, verbatim_value, normalized_value, event_timestamp)
+            VALUES ('needle-99a1', 'error_code', 'LNK1318', 'lnk1318', '2025-02-14T08:05:00Z')
+            """
+        )
+        cur.execute(
+            """
+            INSERT INTO graph_edges (source_entity, target_entity, relation_type, weight, time_bucket, last_seen)
+            VALUES ('Projects/TaskFlow', 'Sites/github.com', 'visited_site', 4.0, '2025-02', '2025-02-14T08:10:00Z')
+            """
+        )
+
+        for i in range(140):
+            cur.execute(
+                """
+                INSERT INTO rollups (id, task_id, window_start, window_end, title, summary_md, key_points, apps, resources, anchors, workstream_slug, created_at)
+                VALUES (?, 't1', '2026-10-15T12:00:00Z', '2026-10-15T12:10:00Z',
+                        ?, 'Updated UI button spacing and layout', '[]', '["Cursor"]', '[]', '', 'TaskFlow', '2026-10-15T12:10:00Z')
+                """,
+                (f"noise-{i}", f"Routine UI polish {i}"),
+            )
+        con.commit()
+        con.close()
+
+        # 1. Must recall needle past 140 newer rollups with `verified_exact` confidence + citation ID
+        hit = mcp_server.tool_query_graph_memory(query="How did we handle LNK1318?", project="TaskFlow", limit=5)
+        assert hit["status"] == "grounded", f"Expected grounded, got {hit}"
+        assert hit["confidence_tier"] == "verified_exact"
+        assert len(hit["results"]) == 1
+        assert hit["results"][0]["rollup_id"] == "needle-99a1"
+        assert hit["results"][0]["citation_id"] == "TF-2025-02-14-needle"
+        assert "LNK1318" in hit["results"][0]["verified_anchors"]
+        print("  [Pass] Recalled exact technical anchor past >100 newer rollups with citation [TF-2025-02-14-needle].")
+
+        # 2. Must abstain cleanly on unanswerable query (zero hallucination seed)
+        miss = mcp_server.tool_query_graph_memory(query="Terraform EKS cluster autoscaler", project="TaskFlow", limit=5)
+        assert miss["status"] == "insufficient_evidence"
+        assert miss["results"] == []
+        print("  [Pass] Abstention gate returned `insufficient_evidence` with 0 noise rows on unanswerable query.")
+
+        # 3. Bidirectional graph lookup (`Sites/github.com` -> `Projects/TaskFlow`)
+        rev_edges = mcp_server.tool_get_connected_graph("Sites/github.com")
+        assert any(e["target_entity"] == "Projects/TaskFlow" for e in rev_edges), f"Expected reverse edge in {rev_edges}"
+        print("  [Pass] Bidirectional graph traversal resolved `Sites/github.com` -> `Projects/TaskFlow`.")
+
+        # 4. Zero-knowledge HMAC blind search tokens determinism check
+        t1 = crypto.extract_blind_search_tokens("Fixed LNK1318 in src-tauri/src/retrieval.rs")
+        t2 = crypto.extract_blind_search_tokens("LNK1318")
+        assert set(t2).issubset(set(t1)), f"Expected {t2} subset of {t1}"
+        assert all(tok.startswith("bt_") for tok in t1)
+        print("  [Pass] Deterministic E2EE HMAC blind-token extraction verified.")
+
+    finally:
+        if prev_db is None:
+            os.environ.pop("TASKFLOW_DB", None)
+        else:
+            os.environ["TASKFLOW_DB"] = prev_db
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 if __name__ == "__main__":
     test_mcp_tools()
+    test_hybrid_fts_scale_and_abstention()
     test_mcp_stdio_protocol()
     print("\n🎉 ALL TaskFlow MCP tests passed successfully!")

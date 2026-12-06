@@ -234,3 +234,58 @@ def blind_identifier(identifier: str, key: Optional[bytes] = None) -> str:
     active_key = key or get_vault_key()
     h = hmac.new(active_key, identifier.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"blind_{h[:24]}"
+
+
+_BLIND_STOPWORDS = {
+    "a", "an", "the", "in", "on", "at", "to", "for", "of", "and", "or", "is", "was",
+    "with", "by", "that", "this", "it", "from", "as", "be", "how", "what", "why", "where",
+    "when", "who", "which", "did", "do", "does", "we", "i", "you", "my", "our", "me", "us",
+    "have", "has", "had", "were", "been", "about", "into", "over", "after", "before",
+}
+
+
+def extract_blind_search_tokens(
+    *texts: Optional[str],
+    key: Optional[bytes] = None,
+    max_tokens: int = 128,
+) -> list[str]:
+    """Extract normalized lexical & code tokens from texts and return deterministic
+    HMAC-SHA256 blinded hashes (`bt_<16hex>`) for Postgres GIN indexing under E2EE.
+    """
+    import re
+
+    active_key = key or get_vault_key()
+    seen: set[str] = set()
+    blinded: list[str] = []
+
+    token_re = re.compile(r"[A-Za-z0-9][A-Za-z0-9_\-./:#]{1,79}")
+
+    for text in texts:
+        if not text:
+            continue
+        for match in token_re.finditer(text):
+            if len(blinded) >= max_tokens:
+                return blinded
+            raw_tok = match.group(0).strip("._-/:").lower()
+            if len(raw_tok) <= 1 or raw_tok in _BLIND_STOPWORDS:
+                continue
+            # Index both full technical token (e.g. "src-tauri/src/retrieval.rs") and sub-parts ("retrieval.rs", "retrieval")
+            candidates = [raw_tok]
+            for part in re.split(r"[/:#.\-_]+", raw_tok):
+                if len(part) > 2 and part not in _BLIND_STOPWORDS:
+                    candidates.append(part)
+
+            for cand in candidates:
+                if len(blinded) >= max_tokens:
+                    break
+                if cand not in seen:
+                    seen.add(cand)
+                    digest = hmac.new(
+                        active_key,
+                        f"tf-tok:{cand}".encode("utf-8"),
+                        hashlib.sha256,
+                    ).hexdigest()[:16]
+                    blinded.append(f"bt_{digest}")
+
+    return blinded
+
