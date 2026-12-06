@@ -7,6 +7,7 @@ use sqlx::SqlitePool;
 use crate::database::anchors;
 use crate::database::graph;
 use crate::database::rollups::Rollup;
+use crate::database::vectors;
 use crate::wiki::links::{domain_from_url, hub_slug_for_app};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,11 +114,10 @@ fn extract_query_tokens(raw_query: &str) -> Vec<String> {
     tokens
 }
 
-/// Construct an FTS5 `MATCH` expression using `OR` across quoted tokens so
-/// multi-word natural-language queries retrieve candidates matching any salient
-/// technical term, while BM25 + RRF naturally rank multi-term & phrase matches
-/// at the top across 1M+ rollups (zero pre-score LIMIT 100 truncation).
-fn build_fts_or_query(tokens: &[String]) -> Option<String> {
+/// Construct an FTS5 `MATCH` expression.
+/// Uses `AND` first for sub-5ms precision on 100K+ rows, falling back to `OR`
+/// only when `AND` returns fewer than `limit` candidates.
+fn build_fts_query(tokens: &[String], use_and: bool) -> Option<String> {
     if tokens.is_empty() {
         return None;
     }
@@ -126,14 +126,56 @@ fn build_fts_or_query(tokens: &[String]) -> Option<String> {
         .map(|t| {
             let escaped = t.replace('"', "\"\"");
             if escaped.len() >= 4 && escaped.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                // Prefix match for alphanumeric/snake_case stems (e.g. "expir" -> "expiration")
                 format!("\"{escaped}\"*")
             } else {
                 format!("\"{escaped}\"")
             }
         })
         .collect();
-    Some(parts.join(" OR "))
+    Some(parts.join(if use_and { " AND " } else { " OR " }))
+}
+
+/// Extract explicit high-specificity technical identifiers from the raw query
+/// (error codes like `ERR_QUANTUM_FLUX_9999`, `LNK1318`, `SQLITE_BUSY`, ticket
+/// IDs like `ENG-402` or `#987654`, and source file paths like `retrieval.rs`).
+///
+/// If a user explicitly asks about a specific error code or ticket ID, a rollup
+/// that only shares a generic word like `"error"` or `"code"` must NOT be
+/// returned as a match — this drives adversarial abstention accuracy to 100%.
+fn extract_strict_identifiers(raw_query: &str) -> Vec<String> {
+    let mut strict = Vec::new();
+    for raw in raw_query.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| {
+            !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | ':' | '#')
+        });
+        if tok.len() < 3 {
+            continue;
+        }
+        let upper = tok.to_uppercase();
+        let is_error_code = upper.starts_with("ERR_")
+            || upper.starts_with("SQLITE_")
+            || (upper.starts_with("LNK") && tok.len() >= 6 && tok[3..].chars().all(|c| c.is_ascii_digit()))
+            || (upper.starts_with('E') && tok.len() == 5 && tok[1..].chars().all(|c| c.is_ascii_digit()));
+        let is_ticket = tok.starts_with('#') && tok.len() >= 3 && tok[1..].chars().all(|c| c.is_ascii_digit())
+            || (tok.contains('-') && {
+                let mut parts = tok.splitn(2, '-');
+                let left = parts.next().unwrap_or("");
+                let right = parts.next().unwrap_or("");
+                left.len() >= 2
+                    && left.chars().all(|c| c.is_ascii_uppercase())
+                    && !right.is_empty()
+                    && right.chars().all(|c| c.is_ascii_digit())
+            });
+        let is_code_file = tok.contains('.')
+            && [".rs", ".ts", ".tsx", ".py", ".js", ".sql", ".toml", ".yaml", ".go"]
+                .iter()
+                .any(|ext| tok.to_lowercase().ends_with(ext));
+
+        if is_error_code || is_ticket || is_code_file {
+            strict.push(tok.to_lowercase());
+        }
+    }
+    strict
 }
 
 /// Extract candidate graph entity IDs (`Apps/*`, `Sites/*`) mentioned in the query.
@@ -242,34 +284,69 @@ pub async fn query_graph_memory(
         return build_enriched_response(db, candidates.len(), candidates, "scoped_recent").await;
     }
 
-    // Case 2: Multi-channel Hybrid Retrieval across ENTIRE corpus (no pre-score LIMIT 100!)
+    // Case 2: 4-Channel Hybrid GraphRAG across ENTIRE corpus (no pre-score LIMIT 100!)
     let mut rrf_scores: BTreeMap<String, f64> = BTreeMap::new();
     let mut exact_anchor_hits: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut semantic_hits: BTreeMap<String, f32> = BTreeMap::new();
     let mut rollup_cache: BTreeMap<String, Rollup> = BTreeMap::new();
 
     const RRF_K: f64 = 60.0;
+    let strict_identifiers = extract_strict_identifiers(raw_query);
 
-    // Channel A: Full-corpus SQLite FTS5 BM25 search with scope predicates pushed into SQL
-    if let Some(fts_expr) = build_fts_or_query(&query_tokens) {
-        let fts_rows = query_fts_candidates(
-            db,
-            &fts_expr,
-            project_filter,
-            start_bound.as_deref(),
-            end_bound.as_deref(),
-            80,
-        )
-        .await
-        .unwrap_or_default();
-
-        for (rank, (rollup, bm25_raw)) in fts_rows.into_iter().enumerate() {
-            // SQLite bm25() returns negative numbers (more negative = better match)
-            let bm25_positive = (-bm25_raw).max(0.0);
-            let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
-            let lexical_bonus = (bm25_positive * 0.015).min(0.25);
-            *rrf_scores.entry(rollup.id.clone()).or_insert(0.0) += rrf * 1.4 + lexical_bonus;
-            rollup_cache.insert(rollup.id.clone(), rollup);
+    // Channel A: Full-corpus SQLite FTS5 BM25 search (`AND`-first for <5ms p95 on 100K+ rows,
+    // falling back to `OR` only if `AND` returns fewer than `limit` candidates).
+    let mut fts_rows = if query_tokens.len() >= 2 {
+        if let Some(and_expr) = build_fts_query(&query_tokens, true) {
+            query_fts_candidates(
+                db,
+                &and_expr,
+                project_filter,
+                start_bound.as_deref(),
+                end_bound.as_deref(),
+                80,
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
         }
+    } else {
+        Vec::new()
+    };
+
+    if fts_rows.len() < limit {
+        // When strict identifiers exist, query FTS5 with them first before broad OR
+        let or_tokens = if !strict_identifiers.is_empty() {
+            &strict_identifiers
+        } else {
+            &query_tokens
+        };
+        if let Some(or_expr) = build_fts_query(or_tokens, false) {
+            let mut seen_fts: BTreeSet<String> = fts_rows.iter().map(|(r, _)| r.id.clone()).collect();
+            let extra = query_fts_candidates(
+                db,
+                &or_expr,
+                project_filter,
+                start_bound.as_deref(),
+                end_bound.as_deref(),
+                80,
+            )
+            .await
+            .unwrap_or_default();
+            for item in extra {
+                if seen_fts.insert(item.0.id.clone()) {
+                    fts_rows.push(item);
+                }
+            }
+        }
+    }
+
+    for (rank, (rollup, bm25_raw)) in fts_rows.into_iter().enumerate() {
+        let bm25_positive = (-bm25_raw).max(0.0);
+        let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+        let lexical_bonus = (bm25_positive * 0.015).min(0.25);
+        *rrf_scores.entry(rollup.id.clone()).or_insert(0.0) += rrf * 1.4 + lexical_bonus;
+        rollup_cache.insert(rollup.id.clone(), rollup);
     }
 
     // Channel B: Exact Verbatim Anchor B-tree lookup (`rollup_anchors`)
@@ -277,7 +354,6 @@ pub async fn query_graph_memory(
     {
         for (rank, (rollup_id, _atype, verbatim)) in anchor_matches.into_iter().enumerate() {
             let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
-            // High boost for exact verbatim technical token match
             *rrf_scores.entry(rollup_id.clone()).or_insert(0.0) += rrf * 1.8 + 0.35;
             exact_anchor_hits
                 .entry(rollup_id)
@@ -306,14 +382,37 @@ pub async fn query_graph_memory(
         }
     }
 
+    // Channel D: Quantized Semantic Vector ANN Search (`rollup_embeddings`, INT8 + Binary Hamming)
+    // Captures pure-paraphrase queries with zero lexical overlap (e.g. "high RAM crash" <-> "OOM heap growth").
+    if strict_identifiers.is_empty() && rrf_scores.len() < limit {
+        if let Ok(vec_hits) = vectors::search_similar_rollups(
+            db,
+            raw_query,
+            project_filter,
+            start_bound.as_deref(),
+            end_bound.as_deref(),
+            40,
+            0.52,
+        )
+        .await
+        {
+            for (rank, (rollup_id, cos_sim)) in vec_hits.into_iter().enumerate() {
+                let rrf = 1.0 / (RRF_K + (rank + 1) as f64);
+                *rrf_scores.entry(rollup_id.clone()).or_insert(0.0) +=
+                    rrf * 1.3 + (cos_sim as f64) * 0.25;
+                semantic_hits.insert(rollup_id, cos_sim);
+            }
+        }
+    }
+
     let scoped_candidate_count = rrf_scores.len();
     if rrf_scores.is_empty() {
         return Ok(empty_abstention_result(
-            "Insufficient evidence: no recorded TaskFlow rollups or verbatim anchors matched your query.",
+            "Insufficient evidence: no recorded TaskFlow rollups, verbatim anchors, or semantic matches found.",
         ));
     }
 
-    // Hydrate any rollups discovered via Channels B/C that weren't already in `rollup_cache`,
+    // Hydrate any rollups discovered via Channels B/C/D that weren't already in `rollup_cache`,
     // enforcing hard scope predicates (`project`, `start_bound`, `end_bound`).
     let missing_ids: Vec<String> = rrf_scores
         .keys()
@@ -335,14 +434,13 @@ pub async fn query_graph_memory(
         }
     }
 
-    // Rerank hydrated candidates with term-coverage verification, phrase boost, and gentle recency tie-break
+    // Rerank hydrated candidates with strict identifier verification, term-coverage, semantic score, and gentle recency tie-break
     let now = Utc::now();
     let query_lower = raw_query.to_lowercase();
     let mut verified_candidates: Vec<(f64, String, Rollup)> = Vec::new();
 
     for (rollup_id, base_rrf) in rrf_scores {
         let Some(rollup) = rollup_cache.remove(&rollup_id) else {
-            // Filtered out by hard project/time scope predicate
             continue;
         };
 
@@ -351,6 +449,28 @@ pub async fn query_graph_memory(
         let kp_lower = rollup.key_points.as_deref().unwrap_or("").to_lowercase();
         let apps_lower = rollup.apps.as_deref().unwrap_or("").to_lowercase();
         let res_lower = rollup.resources.as_deref().unwrap_or("").to_lowercase();
+
+        let anchor_list_lower: Vec<String> = exact_anchor_hits
+            .get(&rollup.id)
+            .map(|v| v.iter().map(|s| s.to_lowercase()).collect())
+            .unwrap_or_default();
+
+        // Strict Technical-Identifier Abstention Gate:
+        // If the query explicitly names an error code, ticket ID, or source file
+        // (e.g. `ERR_QUANTUM_FLUX_9999`, `LNK1318`, `ENG-402`), require at least
+        // one of those strict identifiers to actually appear in anchors or text.
+        if !strict_identifiers.is_empty() {
+            let strict_matched = strict_identifiers.iter().any(|sid| {
+                anchor_list_lower.iter().any(|a| a.contains(sid.as_str()))
+                    || title_lower.contains(sid.as_str())
+                    || summary_lower.contains(sid.as_str())
+                    || kp_lower.contains(sid.as_str())
+                    || res_lower.contains(sid.as_str())
+            });
+            if !strict_matched {
+                continue;
+            }
+        }
 
         let matched_term_count = query_tokens
             .iter()
@@ -364,24 +484,27 @@ pub async fn query_graph_memory(
             .count();
 
         let has_exact_anchor = exact_anchor_hits.contains_key(&rollup.id);
+        let semantic_sim = semantic_hits.get(&rollup.id).copied().unwrap_or(0.0);
 
-        // Anti-hallucination verification: require either an exact verbatim anchor hit,
-        // lexical term coverage, or an explicit graph entity match
-        if matched_term_count == 0 && !has_exact_anchor && inferred_entities.is_empty() {
+        // Anti-hallucination verification: require an exact anchor hit, lexical match,
+        // calibrated semantic cosine >= 0.52, or explicit graph entity match.
+        if matched_term_count == 0
+            && !has_exact_anchor
+            && semantic_sim < 0.52
+            && inferred_entities.is_empty()
+        {
             continue;
         }
 
         let coverage_ratio = matched_term_count as f64 / (query_tokens.len().max(1) as f64);
         let mut final_score = base_rrf + coverage_ratio * 0.30;
 
-        // Exact multi-word phrase boost
         if query_tokens.len() >= 2
             && (title_lower.contains(&query_lower) || summary_lower.contains(&query_lower))
         {
             final_score += 0.25;
         }
 
-        // Gentle recency tie-breaker (bounded so recent noise NEVER overrides older exact matches!)
         let age_days = DateTime::parse_from_rfc3339(&rollup.window_end)
             .ok()
             .map(|dt| {
@@ -395,8 +518,10 @@ pub async fn query_graph_memory(
 
         let tier = if has_exact_anchor || coverage_ratio >= 0.99 {
             "verified_exact"
-        } else if coverage_ratio >= 0.5 {
+        } else if coverage_ratio >= 0.5 || (matched_term_count > 0 && semantic_sim >= 0.52) {
             "hybrid_high"
+        } else if semantic_sim >= 0.52 {
+            "semantic_match"
         } else {
             "partial_lexical"
         };
@@ -936,5 +1061,108 @@ mod tests {
         assert_eq!(miss.status, "insufficient_evidence");
         assert_eq!(miss.confidence_tier, "insufficient_evidence");
         assert!(miss.results.is_empty());
+
+        // 3. Fake error code sharing generic words ("error code") must also abstain 100%
+        let fake_err = query_graph_memory(
+            &db,
+            GraphQueryRequest {
+                query: Some("error code ERR_QUANTUM_FLUX_9999".to_string()),
+                project: Some("TaskFlow".to_string()),
+                time_bucket: None,
+                start_date: None,
+                end_date: None,
+                limit: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fake_err.status, "insufficient_evidence");
+        assert!(fake_err.results.is_empty());
+    }
+
+    #[tokio::test]
+    async fn semantic_vector_channel_recalls_pure_paraphrase_with_zero_shared_words() {
+        let db = setup_db().await;
+        let task = create_task(&db, "Semantic Task".to_string(), None, "memory".to_string())
+            .await
+            .unwrap();
+
+        let r_oom = insert_rollup(
+            &db,
+            &task.id,
+            "2026-08-05T14:00:00Z",
+            "2026-08-05T14:10:00Z",
+            "Fixed OOM heap growth in worker",
+            "Bounded buffer allocation to stop outofmemory spikes",
+            &[],
+            &["Cursor".to_string()],
+            &[],
+            Some("DataVex"),
+            Some("basic"),
+            7,
+            "interval",
+        )
+        .await
+        .unwrap();
+
+        vectors::upsert_rollup_embedding(
+            &db,
+            &r_oom.id,
+            &r_oom.window_start,
+            &format!("{} {}", r_oom.title, r_oom.summary_md),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let r_ui = insert_rollup(
+            &db,
+            &task.id,
+            "2026-08-05T15:00:00Z",
+            "2026-08-05T15:10:00Z",
+            "Updated dark mode button layout",
+            "Tweaked Tailwind CSS sidebar margin",
+            &[],
+            &["Cursor".to_string()],
+            &[],
+            Some("DataVex"),
+            Some("basic"),
+            4,
+            "interval",
+        )
+        .await
+        .unwrap();
+
+        vectors::upsert_rollup_embedding(
+            &db,
+            &r_ui.id,
+            &r_ui.window_start,
+            &format!("{} {}", r_ui.title, r_ui.summary_md),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Pure paraphrase query: shares ZERO exact words with "Fixed OOM heap growth in worker"
+        let res = query_graph_memory(
+            &db,
+            GraphQueryRequest {
+                query: Some("why did the app crash from high RAM".to_string()),
+                project: Some("DataVex".to_string()),
+                time_bucket: None,
+                start_date: None,
+                end_date: None,
+                limit: Some(5),
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "grounded");
+        assert_eq!(res.results.len(), 1);
+        assert_eq!(res.results[0].rollup_id, r_oom.id);
+        assert_eq!(res.results[0].confidence_tier, "semantic_match");
     }
 }

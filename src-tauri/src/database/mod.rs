@@ -7,6 +7,7 @@ pub mod retrieval;
 pub mod rollups;
 pub mod schema;
 pub mod tasks;
+pub mod vectors;
 
 use std::{path::Path, time::Duration};
 

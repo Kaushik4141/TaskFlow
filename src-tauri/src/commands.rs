@@ -578,63 +578,8 @@ pub async fn save_cloud_settings(
 
 #[tauri::command]
 pub async fn sync_cloud_now(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
-    let settings = get_settings(state.clone()).await?;
-    let url = settings.get("supabase_url").cloned().unwrap_or_default();
-    let key = settings.get("supabase_key").cloned().unwrap_or_default();
-    if url.trim().is_empty() || key.trim().is_empty() {
-        return Err("Supabase URL and Key must be configured before syncing.".to_string());
-    }
-
-    // Locate `mcp-cloud/supabase_client.py` relative to workspace or executable
-    let candidate_scripts = [
-        std::path::PathBuf::from("mcp-cloud/supabase_client.py"),
-        std::path::PathBuf::from("../mcp-cloud/supabase_client.py"),
-    ];
-    let script_path = candidate_scripts
-        .into_iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| "Cloud sync script (mcp-cloud/supabase_client.py) not found.".to_string())?;
-
-    let python_bins = if cfg!(windows) {
-        vec!["python", "python3"]
-    } else {
-        vec!["python3", "python"]
-    };
-
-    let mut last_err = String::new();
-    for bin in python_bins {
-        let output = tokio::process::Command::new(bin)
-            .arg(&script_path)
-            .arg("--sync")
-            .env("SUPABASE_URL", &url)
-            .env("SUPABASE_KEY", &key)
-            .output()
-            .await;
-
-        match output {
-            Ok(out) if out.status.success() => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                // Extract JSON payload printed after header lines
-                if let Some(json_start) = stdout.find('{') {
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&stdout[json_start..]) {
-                        return Ok(parsed);
-                    }
-                }
-                return Ok(serde_json::json!({ "success": true, "raw": stdout.trim() }));
-            }
-            Ok(out) => {
-                last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                if last_err.is_empty() {
-                    last_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                }
-            }
-            Err(e) => {
-                last_err = e.to_string();
-            }
-        }
-    }
-
-    Err(format!("Cloud sync failed: {last_err}"))
+    let report = crate::cloud_sync::sync_all_to_supabase(&state.db).await?;
+    serde_json::to_value(report).map_err(|e| format!("Failed to serialize sync report: {e}"))
 }
 
 #[tauri::command]

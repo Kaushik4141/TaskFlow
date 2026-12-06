@@ -308,6 +308,20 @@ def compute_file_hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _compute_rotated_embedding(text: str) -> Optional[List[float]]:
+    """Compute 384-dim semantic vector and apply client-key orthogonal WHT rotation."""
+    if not text or not text.strip():
+        return None
+    try:
+        import embeddings as tf_emb
+        raw_vec = tf_emb.embed_text_local(text)
+        if sum(v * v for v in raw_vec) <= 1e-6:
+            return None
+        return tf_emb.rotate_embedding_orthogonal(raw_vec, get_vault_key())
+    except Exception:
+        return None
+
+
 # =====================================================================
 # Sync Operations: Push Local Memory to Cloud
 # =====================================================================
@@ -510,7 +524,9 @@ def sync_all_to_supabase() -> Dict[str, Any]:
                     "resources": encrypt_json(parse_json(res_raw)),
                     "anchors": encrypt_json(anchor_list),
                     "blind_tokens": blind_toks,
-                    "embedding": None,
+                    "embedding": _compute_rotated_embedding(
+                        f"{r.get('title') or ''} {r.get('summary_md') or ''} {anchors_str} {r.get('workstream_slug') or ''}"
+                    ),
                 }
                 if user_id:
                     r_item["user_id"] = user_id

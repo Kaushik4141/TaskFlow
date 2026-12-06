@@ -1,5 +1,6 @@
 mod ai_client;
 mod capture;
+mod cloud_sync;
 mod commands;
 // `database` and `wiki` are public so `src/bin/detect_dryrun.rs` can replay real
 // captures through the real extractors. The GUI build can't complete on Windows

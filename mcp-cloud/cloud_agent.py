@@ -153,13 +153,24 @@ class CloudMemory:
             if end_date:
                 end_ts = end_date if "T" in end_date else f"{end_date}T23:59:59Z"
 
+        query_vec = None
+        if query:
+            try:
+                import embeddings as tf_emb
+                from crypto import get_vault_key
+                raw_q_vec = tf_emb.embed_text_local(query)
+                if sum(v * v for v in raw_q_vec) > 1e-6:
+                    query_vec = tf_emb.rotate_embedding_orthogonal(raw_q_vec, get_vault_key())
+            except Exception:
+                query_vec = None
+
         payload: Dict[str, Any] = {
             "match_limit": max(1, min(limit, 20)),
             "filter_project": project if project else None,
             "filter_start_ts": start_ts,
             "filter_end_ts": end_ts,
             "query_blind_tokens": query_blind_tokens if query_blind_tokens else None,
-            "query_embedding": None,
+            "query_embedding": query_vec,
         }
         if self.user_id:
             payload["filter_user_id"] = self.user_id

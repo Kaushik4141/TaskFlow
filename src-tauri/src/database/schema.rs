@@ -251,6 +251,25 @@ pub async fn run_migrations(db: &SqlitePool) -> Result<(), sqlx::Error> {
     db.execute("CREATE INDEX IF NOT EXISTS idx_rollup_entities_rollup ON rollup_entities(rollup_id)")
         .await?;
 
+    // Quantized semantic vector index (INT8 384B + 1-bit binary 48B per rollup)
+    // for pure-Rust offline paraphrase & conceptual recall.
+    db.execute(
+        r#"
+        CREATE TABLE IF NOT EXISTS rollup_embeddings (
+            rollup_id    TEXT PRIMARY KEY REFERENCES rollups(id) ON DELETE CASCADE,
+            model_id     TEXT NOT NULL,
+            dims         INTEGER NOT NULL DEFAULT 384,
+            vec_i8       BLOB NOT NULL,
+            vec_bin      BLOB NOT NULL,
+            scale        REAL NOT NULL,
+            window_start TEXT NOT NULL
+        );
+        "#,
+    )
+    .await?;
+    db.execute("CREATE INDEX IF NOT EXISTS idx_rollup_embeddings_model_time ON rollup_embeddings(model_id, window_start DESC)")
+        .await?;
+
     // Full-Text Search (FTS5 BM25) over rollups with a code-aware tokenizer
     // preserving '_', '-', '.', '/', ':', and '#' inside technical identifiers
     // (e.g. LNK1318, ENG-402, src-tauri/src/retrieval.rs, query_graph_memory).
