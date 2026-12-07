@@ -1,3 +1,4 @@
+pub mod anchors;
 pub mod documentation;
 pub mod events;
 pub mod graph;
@@ -6,11 +7,12 @@ pub mod retrieval;
 pub mod rollups;
 pub mod schema;
 pub mod tasks;
+pub mod vectors;
 
 use std::{path::Path, time::Duration};
 
 use sqlx::{
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
     ConnectOptions, SqlitePool,
 };
 
@@ -23,6 +25,10 @@ pub async fn init_database(path: &Path) -> Result<SqlitePool, sqlx::Error> {
         // than relying on a one-off PRAGMA sent to whichever connection the
         // pool happened to check out.
         .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .pragma("mmap_size", "268435456")
+        .pragma("temp_store", "MEMORY")
+        .pragma("cache_size", "-32000")
         .busy_timeout(Duration::from_secs(5))
         .foreign_keys(true)
         .disable_statement_logging();

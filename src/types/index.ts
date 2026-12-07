@@ -228,6 +228,7 @@ export interface ProjectCandidate {
 
 export interface MemorySearchMatch {
   rollupId: string
+  citationId?: string
   taskId: string
   title: string
   projectSlug: string | null
@@ -235,10 +236,12 @@ export interface MemorySearchMatch {
   windowEnd: string
   summaryMd: string
   keyPoints: string[]
+  verifiedAnchors?: string[]
   connectedTools: string[]
   connectedSites: string[]
   dailyNoteLink: string
   score: number
+  confidenceTier?: string
 }
 
 export interface MemorySearchResponse {
@@ -285,5 +288,38 @@ export interface CloudStatus {
   userName: string | null
   userAvatar: string | null
   mcpGatewayUrl?: string | null
+}
+
+export interface HarnessResult {
+  runId: string
+  status: 'completed' | 'halted' | 'unverified' | 'failed' | string
+  output: string
+}
+
+export interface AgentRunRecord {
+  runId: string
+  taskPrompt: string
+  timeRange: string
+  sourceFilter: string
+  status: string
+  finalOutput: string | null
+  createdAt: string
+}
+
+export interface AgentStepRecord {
+  stepId: number
+  runId: string
+  stepIndex: number
+  displayLabel: string
+  toolName: string | null
+  toolArgs: string | null
+  observation: string | null
+  isError: boolean
+  createdAt: string
+}
+
+export interface AgentRunTrace {
+  run: AgentRunRecord
+  steps: AgentStepRecord[]
 }
 

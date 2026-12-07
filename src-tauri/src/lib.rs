@@ -1,6 +1,8 @@
+pub mod agent;
 mod ai_client;
 mod capture;
 pub mod classifier;
+mod cloud_sync;
 mod commands;
 // `database`, `wiki`, and `classifier` are public so dry-run binaries can replay
 // real captures through the real extractors and on-device neural network.
@@ -202,6 +204,8 @@ pub fn run() {
             commands::reject_project_candidate,
             commands::query_graph_memory,
             commands::search_memory,
+            commands::run_agent_harness,
+            commands::get_agent_run,
             commands::get_cloud_status,
             commands::save_cloud_settings,
             commands::sync_cloud_now,
