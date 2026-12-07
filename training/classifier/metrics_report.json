@@ -1,0 +1,65 @@
+{
+  "model_version": "taskflow-tinynet-v1",
+  "teacher_backbone": "minishlab/potion-base-8M",
+  "vocab_size": 19961,
+  "hash_buckets": 12288,
+  "embed_dim": 96,
+  "hidden_dim": 128,
+  "num_categories": 17,
+  "categories": [
+    "coding",
+    "terminal",
+    "research",
+    "learning",
+    "writing",
+    "design",
+    "media_production",
+    "planning",
+    "meetings",
+    "communication",
+    "data_finance",
+    "operations",
+    "entertainment",
+    "gaming",
+    "social_feed",
+    "shopping_personal",
+    "private_personal"
+  ],
+  "model_size_bytes": 3714167,
+  "model_size_mb": 3.542,
+  "temp_prod": 1.32,
+  "temp_cat": 0.9,
+  "training_seconds": 122.8,
+  "metrics": {
+    "validation": {
+      "prod_accuracy": 0.9973,
+      "prod_f1": 0.998,
+      "prod_auroc": 1.0,
+      "prod_ece": 0.003,
+      "category_accuracy": 0.9906,
+      "category_macro_f1": 0.9904,
+      "relevance_mae": 0.0682,
+      "samples": 5560
+    },
+    "dual_use_adversarial": {
+      "prod_accuracy": 1.0,
+      "prod_f1": 1.0,
+      "prod_auroc": 1.0,
+      "prod_ece": 0.0003,
+      "category_accuracy": 1.0,
+      "category_macro_f1": 1.0,
+      "relevance_mae": 0.0357,
+      "samples": 1200
+    },
+    "unseen_zero_overlap_gold": {
+      "prod_accuracy": 0.9419,
+      "prod_f1": 0.9593,
+      "prod_auroc": 0.9789,
+      "prod_ece": 0.0614,
+      "category_accuracy": 0.7996,
+      "category_macro_f1": 0.7944,
+      "relevance_mae": 0.1131,
+      "samples": 1068
+    }
+  }
+}

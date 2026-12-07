@@ -1,6 +1,7 @@
 use regex::Regex;
 
 const EXCLUDED_APPS: &[&str] = &[
+    // Password managers & credential vaults
     "1password",
     "bitwarden",
     "lastpass",
@@ -8,9 +9,23 @@ const EXCLUDED_APPS: &[&str] = &[
     "dashlane",
     "keychain",
     "kwallet",
+    "keychain access",
+    "credential manager",
+    "certificate manager",
+    // Personal finance & tax apps
     "mint",
     "quicken",
     "turbotax",
+    // Personal / private messaging apps (Option A: hard-excluded before capture/OCR)
+    "whatsapp",
+    "telegram",
+    "signal",
+    "imessage",
+    "wechat",
+    "viber",
+    "snapchat",
+    "facebook messenger",
+    // Media & streaming players
     "spotify",
     "music",
     "vlc",
@@ -19,20 +34,36 @@ const EXCLUDED_APPS: &[&str] = &[
     "netflix",
     "prime video",
     "disney",
-    "keychain access",
-    "credential manager",
-    "certificate manager",
     // Obsidian is TaskFlow's OUTPUT, not an activity source: capturing it
     // records the vault recording itself.
     "obsidian",
 ];
 
 const EXCLUDED_WINDOW_PATTERNS: &[&str] = &[
+    // Private / incognito browser windows
     "private browsing",
     "incognito",
     "inprivate",
     "private - ",
     " - private",
+    // Personal web messengers
+    "whatsapp",
+    "web.whatsapp",
+    "telegram web",
+    "facebook messenger",
+    "messenger | facebook",
+    // Personal banking, healthcare, dating & private photos
+    "netbanking",
+    "online banking",
+    "internet banking",
+    "mobile banking",
+    "mychart",
+    "patient portal",
+    "google photos",
+    "icloud photos",
+    "tinder",
+    "bumble",
+    "hinge",
 ];
 
 const SENSITIVE_FILE_PATTERNS: &[&str] = &[
@@ -410,6 +441,27 @@ mod tests {
         assert!(!filter.is_clipboard_quarantined("https://github.com/Kaushik4141/TaskFlow"));
         assert!(!filter.is_clipboard_quarantined("git checkout -b feature/auth"));
         assert!(!filter.is_clipboard_quarantined("This is a regular sentence copied from documentation."));
+    }
+
+    #[test]
+    fn hard_excludes_private_messengers_banking_and_health_portals() {
+        let filter = PrivacyFilter::default();
+
+        // Private desktop & web messengers must be dropped at Gate 0 before capture/OCR
+        assert!(!filter.should_capture_window("WhatsApp", "WhatsApp"));
+        assert!(!filter.should_capture_window("WhatsApp.exe", "(3) WhatsApp — Mom"));
+        assert!(!filter.should_capture_window("Google Chrome", "(2) WhatsApp Web - Google Chrome"));
+        assert!(!filter.should_capture_window("Telegram", "Telegram — Family Group"));
+        assert!(!filter.should_capture_window("Signal", "Signal — Private Chat"));
+
+        // Banking, healthcare & private photos must be dropped at Gate 0
+        assert!(!filter.should_capture_window("Google Chrome", "HDFC Bank NetBanking - Google Chrome"));
+        assert!(!filter.should_capture_window("Firefox", "MyChart Patient Portal - Mozilla Firefox"));
+        assert!(!filter.should_capture_window("Google Chrome", "Google Photos - Family Album - Google Chrome"));
+
+        // Work communication & engineering tools must still pass Gate 0
+        assert!(filter.should_capture_window("Slack", "#engineering - TaskFlow HQ - Slack"));
+        assert!(filter.should_capture_window("Cursor", "privacy.rs — TaskFlow — Cursor"));
     }
 }
 
