@@ -3,7 +3,7 @@ services:
     name: taskflow-mcp-brain
     runtime: python
     plan: free
-    buildCommand: "echo 'No external dependencies required for pure Python MCP engine'"
+    buildCommand: "pip install 'cryptography>=41.0.0'"
     startCommand: "python mcp-cloud/mcp_server.py"
     healthCheckPath: /health
     envVars:
@@ -11,5 +11,9 @@ services:
         value: "1"
       - key: SUPABASE_URL
         sync: false
-      - key: SUPABASE_KEY
+      - key: SUPABASE_KEY # Use Supabase service_role key (RLS blocks anon reads)
+        sync: false
+      - key: TASKFLOW_VAULT_KEY # Same Fernet key as desktop SQLite vault_encryption_key
+        sync: false
+      - key: TASKFLOW_USER_ID # Optional default Supabase auth user UUID
         sync: false

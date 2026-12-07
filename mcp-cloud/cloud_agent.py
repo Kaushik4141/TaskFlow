@@ -263,11 +263,16 @@ class CloudMemory:
             params["user_id"] = f"eq.{self.user_id}"
         rows = self._request("vault_notes", method="GET", params=params)
         if rows and isinstance(rows, list):
+            raw_cipher = rows[0].get("content", "")
+            raw_content = decrypt_text(raw_cipher)
+            if isinstance(raw_content, str) and raw_content.startswith("enc:v1:"):
+                return {
+                    "error": "manifest.json found in cloud mirror but could not be decrypted. Ensure `cryptography` is installed and `TASKFLOW_VAULT_KEY` matches the desktop vault key."
+                }
             try:
-                raw_content = decrypt_text(rows[0].get("content", ""))
                 return json.loads(raw_content or "{}")
-            except Exception:
-                pass
+            except Exception as e:
+                return {"error": f"manifest.json found in cloud mirror but failed to parse JSON: {e}"}
         return {"error": "manifest.json not found in cloud mirror"}
 
     def read_project(self, project_slug: str, max_lines: int = 50) -> Dict[str, Any]:
